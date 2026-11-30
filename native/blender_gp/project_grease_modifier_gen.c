@@ -468,9 +468,12 @@ static void duplicateStroke(Object *ob,
   for (int j = 0; j < gps->totpoints; j++) {
     float minter[3];
     if (j == 0) {
+/* END VERBATIM */
+/* Project Grease: guard 1-point stroke in multiply modifier (read past end) */
       /* A 1-point stroke has no pt[1]; Blender reads past the end here. */
       minter_v3_v3v3v3_ref(
           minter, NULL, &pt[j].x, (gps->totpoints > 1) ? &pt[j + 1].x : NULL, stroke_normal);
+/* BEGIN VERBATIM source/blender/gpencil_modifiers_legacy/intern/MOD_gpencil_legacy_multiply.c */
     }
     else if (j == gps->totpoints - 1) {
       minter_v3_v3v3v3_ref(minter, &pt[j - 1].x, &pt[j].x, NULL, stroke_normal);
@@ -627,11 +630,14 @@ static bool stroke_dash(const bGPDstroke *gps,
     }
 
     const int size = MIN2(gps->totpoints - new_stroke_offset, seg);
+/* END VERBATIM */
+/* Project Grease: guard size <= 0 in dash modifier (hang when dash == 0) */
     if (size <= 0) {
       /* Advance like the normal tail; a bare `continue` never moves and hangs when dash == 0. */
       new_stroke_offset += MAX2(MAX2(seg, 0) + MAX2(real_gap(ds), 0), 1);
       ds = (ds == last_segment) ? first_segment : ds + 1;
       trim_start = 0;
+/* BEGIN VERBATIM source/blender/gpencil_modifiers_legacy/intern/MOD_gpencil_legacy_dash.c */
       continue;
     }
 

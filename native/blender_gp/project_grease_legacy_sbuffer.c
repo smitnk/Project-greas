@@ -74,10 +74,13 @@ void gpencil_subdivide_stroke(bGPdata *gpd, bGPDstroke *gps, const int subdivide
   bGPDspoint *temp_points;
   int totnewpoints, oldtotpoints;
   int i2;
+/* END VERBATIM */
 
+/* Project Grease: guard empty/NULL stroke and subdivide <= 0 in gpencil_subdivide_stroke */
   if (gps == NULL || gps->points == NULL || gps->totpoints < 2 || subdivide <= 0) {
     return;
   }
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_utils.c */
 
   /* loop as many times as levels */
   for (int s = 0; s < subdivide; s++) {

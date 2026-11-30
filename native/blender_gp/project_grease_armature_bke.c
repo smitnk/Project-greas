@@ -311,9 +311,12 @@ static void equalize_cubic_bezier(const float control[4][3],
     sum += segment_scales[i];
   }
 
+/* END VERBATIM */
+/* Project Grease: guard all-zero bezier scale sum (inf/NaN parameters) */
   if (sum != 0.0f) { /* ADAPTED: all-zero scales would give inf/NaN parameters */
     dist_step /= sum;
   }
+/* BEGIN VERBATIM source/blender/blenkernel/intern/armature.c */
 
   r_t_points[0] = 0.0f;
 
@@ -325,9 +328,12 @@ static void equalize_cubic_bezier(const float control[4][3],
       nr++;
     }
 
+/* END VERBATIM */
+/* Project Grease: guard zero-length bezier segment (0/0 NaN) */
     /* ADAPTED: coincident control points make the segment length 0 (0/0 = NaN). */
     const float seg_len = pdist[nr] - pdist[nr - 1];
     float fac = (seg_len != 0.0f) ? (pdist[nr] - dist) / seg_len : 0.0f;
+/* BEGIN VERBATIM source/blender/blenkernel/intern/armature.c */
 
     r_t_points[i] = (nr - fac) / temp_segments;
   }
@@ -992,9 +998,12 @@ void BKE_pchan_bbone_deform_segment_index(const bPoseChannel *pchan,
 {
   int segments = pchan->bone->segments;
 
+/* END VERBATIM */
+/* Project Grease: guard non-finite bbone segment position (floorf(NaN) UB) */
   if (!isfinite(pos)) { /* ADAPTED: CLAMP keeps NaN, and (int)floorf(NaN) is UB */
     pos = 0.0f;
   }
+/* BEGIN VERBATIM source/blender/blenkernel/intern/armature.c */
   CLAMP(pos, 0.0f, 1.0f);
 
   /* Calculate the indices of the 2 affecting b_bone segments.
@@ -1507,6 +1516,8 @@ void BKE_armature_where_is_bone(Bone *bone, const Bone *bone_parent, const bool 
   /* Bone Space */
   sub_v3_v3v3(vec, bone->tail, bone->head);
   bone->length = len_v3(vec);
+/* END VERBATIM */
+/* Project Grease: guard zero-length bone in mat3_to_vec_roll (singular roll matrix) */
   if (bone->length == 0.0f) {
     /* ADAPTED: a zero vector gives cos(roll) * I, singular at roll = +-pi/2; use the +Y rest axis. */
     const float rest[3] = {0.0f, 1.0f, 0.0f};
@@ -1515,6 +1526,7 @@ void BKE_armature_where_is_bone(Bone *bone, const Bone *bone_parent, const bool 
   else {
     vec_roll_to_mat3(vec, bone->roll, bone->bone_mat);
   }
+/* BEGIN VERBATIM source/blender/blenkernel/intern/armature.c */
 
   /* this is called on old file reading too... */
   if (bone->xwidth == 0.0f) {
@@ -1639,9 +1651,12 @@ static void b_bone_deform(const bPoseChannel *pchan,
   y = mat[0][1] * co[0] + mat[1][1] * co[1] + mat[2][1] * co[2] + mat[3][1];
 
   /* Calculate the indices of the 2 affecting b_bone segments. */
+/* END VERBATIM */
+/* Project Grease: guard zero-length bone in bbone deform (y / length NaN) */
   /* ADAPTED: a zero-length bone would make y / length NaN (0/0) or inf. */
   BKE_pchan_bbone_deform_segment_index(
       pchan, pchan->bone->length > FLT_EPSILON ? y / pchan->bone->length : 0.0f, &index, &blend);
+/* BEGIN VERBATIM source/blender/blenkernel/intern/armature_deform.c */
 
   pchan_deform_accumulate(
       &quats[index], mats[index + 1].mat, co, weight * (1.0f - blend), vec, dq, defmat);
@@ -3805,8 +3820,11 @@ static float get_weight(float dist, float decay_rad, float dif_rad)
     weight = 1.0f;
   }
   else {
+/* END VERBATIM */
+/* Project Grease: guard zero decay radius in get_weight (divide by zero) */
     /* ADAPTED: dif_rad == 0 (decay 0) divided by zero: treat as fully past the falloff. */
     weight = interpf(0.0f, 0.9f, (dif_rad != 0.0f) ? (dist - decay_rad) / dif_rad : 1.0f);
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_armature.c */
   }
 
   return weight;

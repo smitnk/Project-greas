@@ -1451,7 +1451,10 @@ static int gpencil_points_from_stack(tGPDfill *tgpf)
     return 0;
   }
 
+/* END VERBATIM */
+/* Project Grease: sbuffer_used is not truncated to short (overflow for large fills) */
   tgpf->sbuffer_used = totpoints;
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_fill.c */
   tgpf->sbuffer = MEM_callocN(sizeof(tGPspoint) * totpoints, __func__);
 
   point2D = tgpf->sbuffer;
@@ -1624,8 +1627,11 @@ static void gpencil_create_extensions_radius(tGPDfill *tgpf)
       sub_v3_v3v3(tan2, &pt2->x, &pt1->x);
       d2 = normalize_v3(tan2);
       total_length += d2;
+/* END VERBATIM */
+/* Project Grease: guard coincident points in extension curvature (inf/NaN) */
       /* coincident points make d1/d2 0: k becomes inf/NaN and a bogus extension is added */
       if (i > 1 && min_ff(d1, d2) > 1e-6f) {
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_fill.c */
         float curvature[3];
         sub_v3_v3v3(curvature, tan2, tan1);
         float k = normalize_v3(curvature);
@@ -1676,9 +1682,12 @@ static void gpencil_create_extensions_radius(tGPDfill *tgpf)
       if ((gps2->flag & GP_STROKE_NOFILL) && (gps2->flag & GP_STROKE_TAG)) {
         continue;
       }
+/* END VERBATIM */
+/* Project Grease: skip strokes without points */
       if (gps2->points == NULL || gps2->totpoints < 1) {
         continue;
       }
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_fill.c */
 
       /* Don't check endpoint distances unless the bounding boxes of the strokes
        * are close enough together that they can plausibly be connected. */

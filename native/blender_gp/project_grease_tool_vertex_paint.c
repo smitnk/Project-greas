@@ -413,6 +413,7 @@ static bool brush_tint_apply(tGP_BrushVertexpaintData *gso,
   float inf = (brush_influence_calc(gso, radius, co) * brush->gpencil_settings->draw_strength) /
               100.0f;
   float inf_fill = (gso->pressure * brush->gpencil_settings->draw_strength) / 1000.0f;
+
   CLAMP(inf, 0.0f, 1.0f);
   CLAMP(inf_fill, 0.0f, 1.0f);
 
@@ -532,8 +533,11 @@ static bool brush_blur_apply(tGP_BrushVertexpaintData *gso,
   float inf = (brush_influence_calc(gso, radius, co) * brush->gpencil_settings->draw_strength) /
               100.0f;
   float inf_fill = (gso->pressure * brush->gpencil_settings->draw_strength) / 1000.0f;
+/* END VERBATIM */
+/* Project Grease: clamp influence in vertex paint blur to avoid colour extrapolation */
   CLAMP(inf, 0.0f, 1.0f); /* a stray pressure / strength must not extrapolate the colour blend */
   CLAMP(inf_fill, 0.0f, 1.0f);
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_vertex_paint.c */
 
   bGPDspoint *pt = &gps->points[pt_index];
 
@@ -569,8 +573,11 @@ static bool brush_average_apply(tGP_BrushVertexpaintData *gso,
   float inf = (brush_influence_calc(gso, radius, co) * brush->gpencil_settings->draw_strength) /
               100.0f;
   float inf_fill = (gso->pressure * brush->gpencil_settings->draw_strength) / 1000.0f;
+/* END VERBATIM */
+/* Project Grease: clamp influence in vertex paint average to avoid colour extrapolation */
   CLAMP(inf, 0.0f, 1.0f); /* a stray pressure / strength must not extrapolate the colour blend */
   CLAMP(inf_fill, 0.0f, 1.0f);
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_vertex_paint.c */
 
   bGPDspoint *pt = &gps->points[pt_index];
 

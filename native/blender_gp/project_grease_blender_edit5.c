@@ -138,14 +138,19 @@ static bool gpencil_check_collision(bGPDstroke *gps,
   return hit;
 }
 
+/* END VERBATIM */
+/* Project Grease: gpencil_copy_points takes a dvert snapshot (point-insert weight corruption) */
 static void gpencil_copy_points(bGPDstroke *gps,
                                 bGPDspoint *pt,
                                 bGPDspoint *pt_final,
                                 const MDeformVert *src_dvert,
                                 int i,
                                 int i2)
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_utils.c */
 {
   /* don't copy same point */
+/* END VERBATIM */
+/* Project Grease: copy points / dvert from the snapshot instead of the overwritten array */
   if (i != i2) {
     copy_v3_v3(&pt_final->x, &pt->x);
     pt_final->pressure = pt->pressure;
@@ -161,6 +166,7 @@ static void gpencil_copy_points(bGPDstroke *gps,
    * would see entries already overwritten (i2 >= i) and free weights still to be read. */
   if (gps->dvert != NULL && src_dvert != NULL) {
     const MDeformVert *dvert = &src_dvert[i];
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_utils.c */
     MDeformVert *dvert_final = &gps->dvert[i2];
     MEM_SAFE_FREE(dvert_final->dw);
 
@@ -189,14 +195,20 @@ static void gpencil_insert_point(bGPdata *gpd,
   if (a_pt) {
     totnewpoints++;
   }
+/* END VERBATIM */
+/* Project Grease: skip duplicate extra point when b_pt == a_pt */
   if (b_pt && b_pt != a_pt) {
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_utils.c */
     totnewpoints++;
   }
 
   /* duplicate points in a temp area */
   temp_points = MEM_dupallocN(gps->points);
+/* END VERBATIM */
+/* Project Grease: snapshot the old dvert array before it is reallocated */
   /* shallow snapshot of the weights: the dw arrays stay owned by it until freed below */
   MDeformVert *temp_dvert = (gps->dvert != NULL) ? MEM_dupallocN(gps->dvert) : NULL;
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_utils.c */
   oldtotpoints = gps->totpoints;
 
   /* look index of base points because memory is changed when resize points array */
@@ -217,7 +229,10 @@ static void gpencil_insert_point(bGPdata *gpd,
   gps->points = MEM_recallocN(gps->points, sizeof(*gps->points) * gps->totpoints);
   if (gps->dvert != NULL) {
     gps->dvert = MEM_recallocN(gps->dvert, sizeof(*gps->dvert) * gps->totpoints);
+/* END VERBATIM */
+/* Project Grease: zero the reallocated dvert array */
     memset(gps->dvert, 0, sizeof(*gps->dvert) * gps->totpoints);
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_utils.c */
   }
 
   /* copy all points */
@@ -225,13 +240,19 @@ static void gpencil_insert_point(bGPdata *gpd,
   for (int i = 0; i < oldtotpoints; i++) {
     bGPDspoint *pt = &temp_points[i];
     bGPDspoint *pt_final = &gps->points[i2];
+/* END VERBATIM */
+/* Project Grease: pass the dvert snapshot to gpencil_copy_points */
     gpencil_copy_points(gps, pt, pt_final, temp_dvert, i, i2);
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_utils.c */
 
     /* create new point duplicating point and copy location */
     if (ELEM(i, a_idx, b_idx)) {
       i2++;
       pt_final = &gps->points[i2];
+/* END VERBATIM */
+/* Project Grease: pass the dvert snapshot to gpencil_copy_points */
       gpencil_copy_points(gps, pt, pt_final, temp_dvert, i, i2);
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_utils.c */
       copy_v3_v3(&pt_final->x, (i == a_idx) ? co_a : co_b);
 
       /* Un-select. */
@@ -246,12 +267,15 @@ static void gpencil_insert_point(bGPdata *gpd,
   BKE_gpencil_stroke_geometry_update(gpd, gps);
 
   MEM_SAFE_FREE(temp_points);
+/* END VERBATIM */
+/* Project Grease: free the dvert snapshot (leak fix) */
   if (temp_dvert != NULL) {
     for (int i = 0; i < oldtotpoints; i++) {
       MEM_SAFE_FREE(temp_dvert[i].dw);
     }
     MEM_freeN(temp_dvert);
   }
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_utils.c */
 }
 
 static float gpencil_calc_factor(const float p2d_a1[2],
@@ -314,8 +338,11 @@ int ED_gpencil_select_stroke_segment(bGPdata *gpd,
   }
 
   if (totstrokes == 0) {
+/* END VERBATIM */
+/* Project Grease: free temporaries on the no-strokes early return (leak fix) */
     MEM_freeN(gps_array);
     MEM_freeN(oldpoints);
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_utils.c */
     return 0;
   }
 
@@ -329,8 +356,11 @@ int ED_gpencil_select_stroke_segment(bGPdata *gpd,
     }
   }
   if (cur_idx < 0) {
+/* END VERBATIM */
+/* Project Grease: free temporaries on the no-current-stroke early return (leak fix) */
     MEM_freeN(gps_array);
     MEM_freeN(oldpoints);
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_utils.c */
     return 0;
   }
 

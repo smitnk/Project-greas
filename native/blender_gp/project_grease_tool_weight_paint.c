@@ -48,7 +48,9 @@
 #define GP_FIND_NEAREST_BUFFER_CHUNK 1024
 #define GP_FIND_NEAREST_EPSILON 1e-6f
 #define GP_STROKE_HASH_BITSHIFT 16
+/* END VERBATIM */
 
+/* Project Grease: multiframe-safe (stroke, point) hash key for find-nearest dedupe */
 /* Dedupe key for the find-nearest buffer: (stroke, point). Blender's (gps_index << 16) + index restarts
  * gps_index for every frame, so multiframe strokes of different frames collided. */
 typedef struct PGWpointKey {
@@ -67,6 +69,7 @@ static bool pgw_point_key_cmp(const void *a, const void *b)
   const PGWpointKey *ka = a, *kb = b;
   return ka->gps != kb->gps || ka->index != kb->index; /* GHashCmpFP: true when different */
 }
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_weight_paint.c */
 
 /* Grid of Colors for Smear. */
 typedef struct tGP_Grid {
@@ -221,7 +224,10 @@ static void gpencil_select_buffer_ensure(tGP_BrushWeightpaintData *gso, const bo
 
     /* Stroke point hash table (for duplicate checking.) */
     if (gso->fn_added == NULL) {
+/* END VERBATIM */
+/* Project Grease: use the (stroke, point) key hash for the find-nearest buffer */
       gso->fn_added = BLI_ghash_new(pgw_point_key_hash, pgw_point_key_cmp, "GP weight paint find nearest");
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_weight_paint.c */
     }
 
     /* KDtree of stroke points. */
@@ -420,6 +426,8 @@ static bool brush_blur_apply(tGP_BrushWeightpaintData *gso,
   if (count <= 1) {
     return false;
   }
+/* END VERBATIM */
+/* Project Grease: guard coincident points in weight blur (0/0 NaN) */
   if (dist_sum <= 1e-6f) {
     /* coincident points: the distance weights are 0/0 (NaN), use the plain mean of the neighbours */
     for (int i = 0; i < tot; i++) {
@@ -434,6 +442,7 @@ static bool brush_blur_apply(tGP_BrushWeightpaintData *gso,
     }
     blur_weight /= (count - 1);
   }
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_weight_paint.c */
 
   /* Blend weight with blurred weight. */
   dw->weight = interpf(blur_weight, dw->weight, inf);
@@ -569,19 +578,28 @@ static void gpencil_save_selected_point(tGP_BrushWeightpaintData *gso,
 
   /* Store point for finding nearest points (blur, smear). */
   if (gso->use_find_nearest) {
+/* END VERBATIM */
+/* Project Grease: declare (stroke, point) lookup key */
     (void)gps_index;
     PGWpointKey lookup_key = {gps, index};
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_weight_paint.c */
 
     /* Prevent duplicate points in buffer. */
+/* END VERBATIM */
+/* Project Grease: lookup with the (stroke, point) key */
     if (!BLI_ghash_haskey(gso->fn_added, &lookup_key)) {
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_weight_paint.c */
       /* Add stroke point to find-nearest buffer. */
       selected = &gso->fn_pbuffer[gso->fn_used];
       copy_v2_v2_int(selected->pc, pc);
       selected->weight = (dw == NULL) ? 0.0f : dw->weight;
 
+/* END VERBATIM */
+/* Project Grease: insert with an owned (stroke, point) key */
       PGWpointKey *point_key = MEM_mallocN(sizeof(*point_key), __func__);
       *point_key = lookup_key;
       BLI_ghash_insert(gso->fn_added, point_key, POINTER_FROM_INT(gso->fn_used));
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_weight_paint.c */
 
       float pc_f[2];
       copy_v2_fl2(pc_f, (float)pc[0], (float)pc[1]);
@@ -592,7 +610,10 @@ static void gpencil_save_selected_point(tGP_BrushWeightpaintData *gso,
     }
     else {
       /* Update weight of point in buffer. */
+/* END VERBATIM */
+/* Project Grease: update lookup with the (stroke, point) key */
       int *idx = BLI_ghash_lookup(gso->fn_added, &lookup_key);
+/* BEGIN VERBATIM source/blender/editors/gpencil_legacy/gpencil_weight_paint.c */
       selected = &gso->fn_pbuffer[POINTER_AS_INT(idx)];
       selected->weight = (dw == NULL) ? 0.0f : dw->weight;
     }

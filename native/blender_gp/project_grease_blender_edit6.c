@@ -12,6 +12,7 @@
 #include "BLI_utildefines.h"
 #include "DNA_gpencil_legacy_types.h"
 #include "DNA_material_types.h"
+#include "DNA_meshdata_types.h"
 #include "MEM_guardedalloc.h"
 #include "BKE_gpencil_geom_legacy.h"
 #include "BKE_gpencil_legacy.h"

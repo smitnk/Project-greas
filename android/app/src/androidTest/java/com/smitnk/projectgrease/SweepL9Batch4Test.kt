@@ -100,7 +100,7 @@ class SweepL9Batch4Test : SweepBase() {
     }
 
     @Test fun gestureLassoSelects() {
-        line(300f)
+        wavyLine(300f) // a straight line commits only a few points, mostly at its ends (outside the loop)
         assertEquals(0, onUi { controller.selectedPointCount() })
         onUi { controller.selectTool(GreaseTool.LASSO) }
         drag(250f to 200f, 950f to 200f, 950f to 400f, 250f to 400f, 250f to 200f)

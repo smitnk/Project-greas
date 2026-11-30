@@ -757,10 +757,14 @@ class DeviceBugfixTest {
     /** Redo while a warp is open cancels the warp: it must not record a step that drops the redo tail. */
     @Test fun redoDuringWarpKeepsRedoStack() {
         drag(200f to 300f, 1000f to 300f)
+        // Warp needs selected points (nativeLatticeBegin), and selecting is an undo step that would drop the redo
+        // tail: select the first stroke BEFORE the second is drawn, so it is still selected once that one is undone.
+        onUi { controller.selectAll() }
         drag(200f to 500f, 1000f to 500f)
         val steps = onUi { controller.history.stepCount }
         onUi { controller.undo() }
         assertTrue("redo available", onUi { controller.history.canRedo })
+        assertTrue("the first stroke is still selected after the undo", onUi { controller.selectedPointCount() } > 0)
         assertTrue("warp opens", onUi { controller.beginWarp() })
         onUi { controller.dragWarp(-1, 40f, 0f) }
         assertTrue(onUi { controller.warpActive })

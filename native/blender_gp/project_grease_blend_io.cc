@@ -30,6 +30,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <type_traits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -275,7 +276,12 @@ struct BlendFileData {
   const SDNA *memsdna = nullptr;
   const char *compflags = nullptr;
   DNA_ReconstructInfo *reconstruct_info = nullptr;
-  std::unordered_map<uintptr_t, void *> datamap; /* oldnewmap: old address -> read memory */
+  struct DataBlock {
+    void *ptr;
+    size_t size; /* bytes allocated at ptr: every typed lookup is checked against it */
+  };
+  std::unordered_map<uintptr_t, DataBlock> datamap; /* oldnewmap: old address -> read memory */
+  std::unordered_map<const void *, size_t> sizes;   /* read memory -> bytes (for casts by type code) */
   std::vector<ID *> ids;
   std::vector<void *> owned;
   ~BlendFileData()
@@ -286,16 +292,36 @@ struct BlendFileData {
     if (filesdna) DNA_sdna_free(filesdna);
   }
   /* newdataadr / BLO_read_data_address: an address nothing was read at is NULL */
-  template<class T> T *R(T *old) const
+  template<class T> T *R(T *old) const { return Rn(old, 1); }
+  /* an array of n elements: nullptr unless the block really holds n * sizeof(T) bytes */
+  template<class T> T *Rn(T *old, int64_t n) const
   {
     auto it = datamap.find((uintptr_t)old);
-    return it == datamap.end() ? nullptr : static_cast<T *>(it->second);
+    if (it == datamap.end() || n < 0) return nullptr;
+    if (uint64_t(n) > uint64_t(it->second.size) / sizeof(std::remove_const_t<T>)) return nullptr;
+    return static_cast<T *>(it->second.ptr);
+  }
+  /* a NUL-terminated string inside its block */
+  const char *Rstr(const char *old) const
+  {
+    auto it = datamap.find((uintptr_t)old);
+    if (it == datamap.end() || it->second.size == 0) return nullptr;
+    return std::memchr(it->second.ptr, 0, it->second.size) ? static_cast<const char *>(it->second.ptr) : nullptr;
+  }
+  /* a block read at p holds at least n bytes (a modifier cast to its type code's struct) */
+  bool fits(const void *p, size_t n) const
+  {
+    auto it = sizes.find(p);
+    return it != sizes.end() && it->second >= n;
   }
   template<class T> T *first(const ListBase &lb) const { return R(static_cast<T *>(lb.first)); }
   template<class T> T *next(const T *l) const { return R(l->next); }
 };
 
-#define FOREACH_READ(T, it, fd, lb) for (T *it = (fd).first<T>(lb); it; it = (fd).next(it))
+/* A list cannot be longer than the number of blocks read; the cap stops a corrupt cyclic list. */
+#define FOREACH_READ(T, it, fd, lb) \
+  if (size_t it##_n = 0; true) \
+    for (T *it = (fd).first<T>(lb); it && it##_n++ <= (fd).datamap.size(); it = (fd).next(it))
 
 struct BHeadRef {
   BHead bh;
@@ -312,6 +338,7 @@ bool read_all(BlendFileData &fd, const void *data, size_t len, char *err, int en
     return true;
   }
   FileReader *raw = BLI_filereader_new_memory(data, len);
+  if (!raw) { set_err(err, en, "Out of memory"); return false; }
   FileReader *file = nullptr;
   if (BLI_file_magic_is_gzip(h)) file = BLI_filereader_new_gzip(raw);
   else if (BLI_file_magic_is_zstd(h)) file = BLI_filereader_new_zstd(raw);
@@ -323,7 +350,18 @@ bool read_all(BlendFileData &fd, const void *data, size_t len, char *err, int en
   char chunk[65536];
   for (;;) {
     const int64_t got = file->read(file, chunk, sizeof(chunk));
-    if (got <= 0) break;
+    if (got < 0) { /* a decompression error is not EOF: a truncated/corrupt stream must fail */
+      file->close(file);
+      set_err(err, en, "Decompression error");
+      return false;
+    }
+    if (got == 0) break;
+    /* decompression-bomb cap */
+    if (fd.buf.size() + size_t(got) > (size_t(1) << 31)) {
+      file->close(file);
+      set_err(err, en, "Decompressed file too large");
+      return false;
+    }
     fd.buf.insert(fd.buf.end(), chunk, chunk + got);
   }
   file->close(file);
@@ -384,15 +422,35 @@ bool read_file_dna(BlendFileData &fd, const std::vector<BHeadRef> &blocks, const
 }
 
 /* read_struct */
-void *read_struct(BlendFileData &fd, const BHeadRef &b)
+size_t mem_struct_size(const SDNA *mem, const char *name)
 {
+  for (int i = 0; i < mem->structs_len; i++) {
+    if (std::strcmp(mem->types[mem->structs[i]->type], name) == 0) return size_t(mem->types_size[mem->structs[i]->type]);
+  }
+  return 0;
+}
+
+void *read_struct(BlendFileData &fd, const BHeadRef &b, size_t *r_size)
+{
+  *r_size = 0;
   if (b.bh.len <= 0 || b.bh.SDNAnr < 0 || b.bh.SDNAnr >= fd.filesdna->structs_len) return nullptr;
   if (fd.compflags[b.bh.SDNAnr] == SDNA_CMP_REMOVED) return nullptr;
   if (fd.compflags[b.bh.SDNAnr] == SDNA_CMP_NOT_EQUAL) {
-    return DNA_struct_reconstruct(fd.reconstruct_info, b.bh.SDNAnr, b.bh.nr, b.data);
+    /* the file's nr structs must lie inside the block, and the result is nr structs of the
+     * in-memory type */
+    const SDNA_Struct *fs = fd.filesdna->structs[b.bh.SDNAnr];
+    const uint64_t file_size = uint64_t(fd.filesdna->types_size[fs->type]);
+    if (b.bh.nr <= 0 || file_size == 0 || uint64_t(b.bh.nr) * file_size > uint64_t(b.bh.len)) return nullptr;
+    const size_t mem_size = mem_struct_size(fd.memsdna, fd.filesdna->types[fs->type]);
+    if (mem_size == 0) return nullptr;
+    void *r = DNA_struct_reconstruct(fd.reconstruct_info, b.bh.SDNAnr, b.bh.nr, b.data);
+    if (r) *r_size = size_t(b.bh.nr) * mem_size;
+    return r;
   }
   void *temp = MEM_mallocN((size_t)b.bh.len, "read_struct");
+  if (!temp) return nullptr;
   std::memcpy(temp, b.data, (size_t)b.bh.len);
+  *r_size = (size_t)b.bh.len;
   return temp;
 }
 
@@ -422,11 +480,13 @@ bool open_blend(BlendFileData &fd, const void *data, size_t len, char *err, int 
   if (!read_file_dna(fd, blocks, &error)) { set_err(err, en, error ? error : "Bad DNA"); return false; }
   for (const BHeadRef &b : blocks) {
     if (ELEM(b.bh.code, BLO_CODE_DNA1, BLO_CODE_GLOB, BLO_CODE_REND, BLO_CODE_TEST, BLO_CODE_USER)) continue;
-    void *p = read_struct(fd, b);
+    size_t size = 0;
+    void *p = read_struct(fd, b, &size);
     if (!p) continue;
     fd.owned.push_back(p);
-    fd.datamap[(uintptr_t)b.bh.old] = p;
-    if (b.bh.code != BLO_CODE_DATA) fd.ids.push_back(static_cast<ID *>(p));
+    fd.datamap[(uintptr_t)b.bh.old] = {p, size};
+    fd.sizes[p] = size;
+    if (b.bh.code != BLO_CODE_DATA && size >= sizeof(ID)) fd.ids.push_back(static_cast<ID *>(p));
   }
   return true;
 }
@@ -448,8 +508,8 @@ int vgroup_index(const std::vector<std::string> &groups, const char *name)
 
 void import_stroke(std::string &s, const BlendFileData &fd, const bGPDstroke *gps)
 {
-  const bGPDspoint *pts = fd.R(gps->points);
-  const MDeformVert *dvert = fd.R(gps->dvert);
+  const bGPDspoint *pts = fd.Rn(gps->points, gps->totpoints);
+  const MDeformVert *dvert = fd.Rn(gps->dvert, gps->totpoints);
   s += '{';
   key(s, "points");
   s += '[';
@@ -473,8 +533,9 @@ void import_stroke(std::string &s, const BlendFileData &fd, const bGPDstroke *gp
     s += '[';
     bool first = true;
     for (int i = 0; i < gps->totpoints; i++) {
-      const MDeformWeight *dw = fd.R(dvert[i].dw);
-      if (!dw || dvert[i].totweight <= 0) continue;
+      if (dvert[i].totweight <= 0) continue;
+      const MDeformWeight *dw = fd.Rn(dvert[i].dw, dvert[i].totweight);
+      if (!dw) continue;
       if (!first) s += ',';
       first = false;
       s += '[';
@@ -506,6 +567,12 @@ std::vector<ImportedMod> import_modifiers(const BlendFileData &fd, const Object 
 {
   std::vector<ImportedMod> out;
   FOREACH_READ (const GpencilModifierData, md, fd, ob->greasepencil_modifiers) {
+    /* the type code picks the struct the block is cast to: it must hold that many bytes */
+    size_t need = sizeof(GpencilModifierData);
+    if (md->type == eGpencilModifierType_Thick) need = sizeof(ThickGpencilModifierData);
+    else if (md->type == eGpencilModifierType_Tint) need = sizeof(TintGpencilModifierData);
+    else if (md->type == eGpencilModifierType_Armature) need = sizeof(ArmatureGpencilModifierData);
+    if (!fd.fits(md, need)) continue;
     ImportedMod m;
     m.enabled = (md->mode & eGpencilModifierMode_Realtime) != 0;
     if (md->type == eGpencilModifierType_Thick) {
@@ -571,12 +638,14 @@ void import_material(std::string &s, const BlendFileData &fd, const Material *ma
 }
 
 /* make_boneList_recursive: depth first, a bone before its children (the edit-bone list order) */
-void collect_bones(const BlendFileData &fd, const ListBase &lb, int parent, std::vector<std::pair<const Bone *, int>> &out)
+void collect_bones(const BlendFileData &fd, const ListBase &lb, int parent, std::vector<std::pair<const Bone *, int>> &out,
+                   int depth = 0)
 {
+  if (depth > 256 || out.size() > fd.datamap.size()) return; /* a cyclic child tree would recurse forever */
   FOREACH_READ (const Bone, b, fd, lb) {
     const int index = (int)out.size();
     out.emplace_back(b, parent);
-    collect_bones(fd, b->childbase, index, out);
+    collect_bones(fd, b->childbase, index, out, depth + 1);
   }
 }
 
@@ -641,8 +710,8 @@ void import_armature(std::string &s, const BlendFileData &fd, const Object *ob)
   const bAction *act = adt ? fd.R(adt->action) : nullptr;
   first = true;
   if (act) FOREACH_READ (const FCurve, fcu, fd, act->curves) {
-    const char *path = fd.R(fcu->rna_path);
-    const BezTriple *bezt = fd.R(fcu->bezt);
+    const char *path = fd.Rstr(fcu->rna_path); /* strnlen-style: not NUL-terminated is rejected */
+    const BezTriple *bezt = fd.Rn(fcu->bezt, fcu->totvert);
     if (!path || !bezt || fcu->totvert <= 0) continue;
     if (!first) s += ',';
     first = false;
@@ -680,7 +749,7 @@ std::string import_document(const BlendFileData &fd)
   /* the rig: the Armature modifier's object, else the parent, else the first armature */
   const Object *rig = nullptr;
   FOREACH_READ (const GpencilModifierData, md, fd, gp->greasepencil_modifiers) {
-    if (md->type == eGpencilModifierType_Armature && !rig)
+    if (md->type == eGpencilModifierType_Armature && !rig && fd.fits(md, sizeof(ArmatureGpencilModifierData)))
       rig = fd.R(reinterpret_cast<const ArmatureGpencilModifierData *>(md)->object);
   }
   if (!rig && fd.R(gp->parent) && fd.R(gp->parent)->type == OB_ARMATURE) rig = fd.R(gp->parent);
@@ -696,7 +765,7 @@ std::string import_document(const BlendFileData &fd)
   }
   key(s, "materials");
   s += '[';
-  Material **mat = fd.R(gpd->mat);
+  Material **mat = fd.Rn(gpd->mat, gpd->totcol);
   for (int i = 0; i < gpd->totcol; i++) {
     if (i) s += ',';
     import_material(s, fd, mat ? fd.R(mat[i]) : nullptr);
@@ -739,7 +808,7 @@ std::string import_document(const BlendFileData &fd)
       s += '[';
       bool fs = true;
       FOREACH_READ (const bGPDstroke, gps, fd, gpf->strokes) {
-        if (gps->totpoints <= 0 || !fd.R(gps->points)) continue;
+        if (gps->totpoints <= 0 || !fd.Rn(gps->points, gps->totpoints)) continue;
         if (!fs) s += ',';
         fs = false;
         import_stroke(s, fd, gps);
@@ -800,8 +869,9 @@ struct WriteData {
     bh.nr = nr;
     bh.SDNAnr = nr_struct;
     const SDNA_Struct *struct_info = sdna->structs[bh.SDNAnr];
-    bh.len = nr * sdna->types_size[struct_info->type];
-    if (bh.len == 0) return;
+    const int64_t len64 = int64_t(nr) * int64_t(sdna->types_size[struct_info->type]); /* BHead.len is int */
+    if (len64 <= 0 || len64 > INT32_MAX) return;
+    bh.len = int(len64);
     mywrite(&bh, sizeof(BHead));
     mywrite(data, size_t(bh.len));
   }
@@ -817,6 +887,7 @@ struct WriteData {
   {
     if (adr == nullptr || len == 0) return;
     const size_t padded = (len + 3) & ~size_t(3);
+    if (padded > size_t(INT32_MAX)) return; /* BHead.len is int */
     BHead bh;
     bh.code = filecode;
     bh.old = adr;
@@ -1012,9 +1083,12 @@ bool export_document(const JV &root, std::string &out, char *err, int en)
     st->texture_offset[0] = -0.5f;
     st->texture_pixsize = 100.0f;
     st->mix_factor = 0.5f;
+    const JV *j_stroke = jm.get("stroke"); /* get() is nullptr when the key is missing */
+    const JV *j_fill = jm.get("fill");
     for (int c = 0; c < 4; c++) {
-      st->stroke_rgba[c] = (float)jm.get("stroke")->at(c, c == 3 ? 1 : 0);
-      st->fill_rgba[c] = (float)jm.get("fill")->at(c, c == 3 ? 1 : 0);
+      const double def = c == 3 ? 1 : 0;
+      st->stroke_rgba[c] = (float)(j_stroke ? j_stroke->at(c, def) : def);
+      st->fill_rgba[c] = (float)(j_fill ? j_fill->at(c, def) : def);
     }
     SET_FLAG_FROM_TEST(st->flag, jm.n("strokeEnabled", 1) != 0, GP_MATERIAL_STROKE_SHOW);
     SET_FLAG_FROM_TEST(st->flag, jm.n("fillEnabled", 0) != 0, GP_MATERIAL_FILL_SHOW);
@@ -1153,8 +1227,11 @@ bool export_document(const JV &root, std::string &out, char *err, int en)
           for (size_t k = 1; k + 1 < row.arr.size(); k += 2) {
             const int def_nr = (int)row.at(k, -1);
             if (def_nr < 0 || def_nr >= (int)groups.size()) continue;
-            dv->dw = static_cast<MDeformWeight *>(
+            /* keep the old block on failure: assigning NULL straight to dv->dw would leak it */
+            MDeformWeight *grown = static_cast<MDeformWeight *>(
                 MEM_reallocN_id(dv->dw, sizeof(MDeformWeight) * size_t(dv->totweight + 1), "dw"));
+            if (!grown) break;
+            dv->dw = grown;
             dv->dw[dv->totweight].def_nr = def_nr;
             dv->dw[dv->totweight].weight = (float)row.at(k + 1, 0);
             dv->totweight++;

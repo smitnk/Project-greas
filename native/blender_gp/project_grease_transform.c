@@ -706,8 +706,21 @@ int pg_transform_apply_ex(PGTransInfo *t, const float values[3], int input)
     }
     else if (pg_numinput_apply(&t->num, gdir)) {
       if (con) {
-        const int a = (t->con_mode & CON_AXIS0) ? 0 : (t->con_mode & CON_AXIS1) ? 1 : 2;
-        mul_v3_v3fl(gdir, t->spacemtx[a], gdir[0]);
+        /* constraintNumInput: a plane constraint (two axes) takes the first two typed values, in axis order */
+        int axes[3], na = 0;
+        if (t->con_mode & CON_AXIS0) axes[na++] = 0;
+        if (t->con_mode & CON_AXIS1) axes[na++] = 1;
+        if (t->con_mode & CON_AXIS2) axes[na++] = 2;
+        if (na == 2) {
+          float g[3];
+          mul_v3_v3fl(g, t->spacemtx[axes[0]], gdir[0]);
+          madd_v3_v3fl(g, t->spacemtx[axes[1]], gdir[1]);
+          copy_v3_v3(gdir, g);
+        }
+        else {
+          const int a = (t->con_mode & CON_AXIS0) ? 0 : (t->con_mode & CON_AXIS1) ? 1 : 2;
+          mul_v3_v3fl(gdir, t->spacemtx[a], gdir[0]);
+        }
       }
       else {
         float g[3];

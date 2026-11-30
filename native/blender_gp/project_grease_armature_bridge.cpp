@@ -36,6 +36,7 @@ float arg(const float *args, int n, int i, float def = 0.0f) { return args && i 
 
 int pg_arm_bridge_command(Backend &backend, int cmd, int bone, const float *args, int n, const char *name)
 {
+  if (!args) n = 0; /* the n < K checks below then reject before args is dereferenced */
   if (cmd == PG_ARM_CMD_CREATE) return backend.armature(true) ? 1 : 0;
   if (cmd == PG_ARM_CMD_REMOVE) { backend.armature_remove(); return 1; }
   if (cmd == PG_ARM_CMD_BIND) return backend.armature_bind((int)arg(args, n, 0));

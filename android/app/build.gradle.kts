@@ -12,11 +12,25 @@ android {
         applicationId = "com.smitnk.projectgrease"
         minSdk = 26
         targetSdk = 35
-        versionCode = 37
-        versionName = "0.060 beta"
+        versionCode = 38
+        versionName = "0.061 beta"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
+    }
+
+    // Release signing only when the keystore comes from CI secrets / env; nothing is committed.
+    // Without PG_KEYSTORE_FILE the release APK stays unsigned (app-release-unsigned.apk), as CI expects.
+    val pgKeystore = System.getenv("PG_KEYSTORE_FILE")?.takeIf { it.isNotBlank() && file(it).exists() }
+    if (pgKeystore != null) {
+        signingConfigs {
+            create("pgRelease") {
+                storeFile = file(pgKeystore)
+                storePassword = System.getenv("PG_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("PG_KEY_ALIAS")
+                keyPassword = System.getenv("PG_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -28,6 +42,8 @@ android {
         // ones are kept by CI (android-shell.yml) for crash symbolication
         release {
             isMinifyEnabled = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (pgKeystore != null) signingConfig = signingConfigs.getByName("pgRelease")
             ndk { abiFilters += listOf("arm64-v8a") }
         }
     }

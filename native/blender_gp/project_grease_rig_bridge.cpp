@@ -19,6 +19,7 @@ static float farg(const float *args, int n, int i, float def = 0.0f) { return ar
 int pg_arm_rig_command(Backend &backend, PGArmature *a, int cmd, int bone, const float *args, int n,
                        const char *name)
 {
+  if (!args) n = 0; /* the n < K checks below then reject before args is dereferenced */
   const char *str = name ? name : "";
   int r;
   switch (cmd) {

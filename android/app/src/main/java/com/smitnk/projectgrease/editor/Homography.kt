@@ -6,6 +6,7 @@ import kotlin.math.abs
 object Homography {
     fun fromQuads(src: FloatArray, dst: FloatArray): FloatArray? {
         if (src.size < 8 || dst.size < 8) return null
+        if (src.any { !it.isFinite() } || dst.any { !it.isFinite() }) return null // NaN slips past the pivot check
         // h00 h01 h02 h10 h11 h12 h20 h21 (h22 = 1): two equations per correspondence
         val a = Array(8) { DoubleArray(9) }
         for (i in 0 until 4) {
@@ -23,11 +24,12 @@ object Homography {
                 for (k in c..8) a[r][k] -= f * a[c][k]
             }
         }
-        return FloatArray(9) { if (it == 8) 1f else (a[it][8] / a[it][it]).toFloat() }
+        return FloatArray(9) { if (it == 8) 1f else (a[it][8] / a[it][it]).toFloat() }.takeIf { m -> m.all { it.isFinite() } }
     }
 
     fun apply(m: FloatArray, x: Float, y: Float): Pair<Float, Float> {
         val w = m[6] * x + m[7] * y + m[8]
+        if (!w.isFinite() || abs(w) < 1e-9f) return x to y // on the vanishing line: no finite image
         return (m[0] * x + m[1] * y + m[2]) / w to (m[3] * x + m[4] * y + m[5]) / w
     }
 }

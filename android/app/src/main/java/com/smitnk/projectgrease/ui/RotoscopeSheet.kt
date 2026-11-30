@@ -36,7 +36,16 @@ class RotoscopeLoader(private val context: Context) {
     /** Names of the threads that decoded: one only, since the retrievers and the decoder are not shared across threads. */
     internal val decodeThreads: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet<String>())
     /** Stops the worker and frees the decoders; call when the editor is left. */
-    fun release() { worker.shutdownNow(); retriever?.release(); exportRetriever?.release() }
+    fun release() {
+        // the retrievers are freed by the worker itself, after the decode it may be in the middle of (never under its feet), then it stops
+        execute { runCatching { retriever?.release() }; runCatching { exportRetriever?.release() } }
+        worker.shutdown()
+    }
+    /** Queues work for the worker; ignored once [release] has stopped it (no RejectedExecutionException for a stale reference). */
+    private fun execute(block: () -> Unit) {
+        if (worker.isShutdown) return
+        try { worker.execute(block) } catch (_: java.util.concurrent.RejectedExecutionException) { }
+    }
     /** Runs a decode on the one worker thread and waits (the sync entry points used to decode on the caller's thread, racing the worker). */
     private fun <T> onWorker(block: () -> T): T =
         try { worker.submit(java.util.concurrent.Callable { block() }).get() } catch (e: java.util.concurrent.ExecutionException) { throw e.cause ?: e }
@@ -54,7 +63,7 @@ class RotoscopeLoader(private val context: Context) {
         val kind = r.kind; val uris = r.uris.toList()
         val k = key(kind, uris, n)
         if (uris.isEmpty() || n < 1 || n > r.frames || cached(r, n) != null || k in failed || !pending.add(k)) return
-        worker.execute {
+        execute {
             // a frame that does not decode is not retried: each failure re-rendered, which asked again
             val t0 = System.nanoTime()
             val ok = try { decode(kind, uris, n) != null } catch (_: Throwable) { false } finally { pending.remove(k) }
@@ -71,7 +80,7 @@ class RotoscopeLoader(private val context: Context) {
             val n = minOf(count, r.frames - first + 1)
             val k = "batch|$uri|$first"
             if (n <= 0 || !pending.add(k)) return
-            worker.execute { try { movieBatch(uri, first, n) } catch (_: Throwable) {} finally { pending.remove(k) } }
+            execute { try { movieBatch(uri, first, n) } catch (_: Throwable) {} finally { pending.remove(k) } }
             return
         }
         for (n in from until from + count) decodeAsync(r, n)
@@ -86,7 +95,7 @@ class RotoscopeLoader(private val context: Context) {
         while (f <= last) {
             val first = f; val n = minOf(12, last - f + 1)
             val k = "batch|$uri|$first"
-            if (pending.add(k)) worker.execute { try { movieBatch(uri, first, n) } catch (_: Throwable) {} finally { pending.remove(k) } }
+            if (pending.add(k)) execute { try { movieBatch(uri, first, n) } catch (_: Throwable) {} finally { pending.remove(k) } }
             f += n
         }
     }
@@ -111,8 +120,11 @@ class RotoscopeLoader(private val context: Context) {
     private fun small(bmp: Bitmap): Triple<IntArray, Int, Int> {
         val s = minOf(1f, MOVIE_SIZE / maxOf(bmp.width, bmp.height).toFloat())
         val b = if (s < 1f) Bitmap.createScaledBitmap(bmp, maxOf(1, (bmp.width * s).toInt()), maxOf(1, (bmp.height * s).toInt()), true) else bmp
-        val px = IntArray(b.width * b.height); b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
-        return Triple(px, b.width, b.height)
+        val result = try {
+            val px = IntArray(b.width * b.height); b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+            Triple(px, b.width, b.height)
+        } finally { if (b !== bmp) b.recycle() } // the scaled copy; the source belongs to the caller
+        return result
     }
 
     fun frame(r: Rotoscope, n: Int): Triple<IntArray, Int, Int>? { val kind = r.kind; val uris = r.uris.toList(); return onWorker { decode(kind, uris, n) } }
@@ -127,10 +139,13 @@ class RotoscopeLoader(private val context: Context) {
             }
             val bmp = (if (Build.VERSION.SDK_INT >= 28) runCatching { mr.getFrameAtIndex(n - 1) }.getOrNull() else null)
                 ?: mr.getFrameAtTime((n - 1) * 1_000_000L / movieFps(mr), MediaMetadataRetriever.OPTION_CLOSEST) ?: return@runCatching null
-            val s = minOf(1f, 1280f / maxOf(bmp.width, bmp.height))
-            val b = if (s < 1f) Bitmap.createScaledBitmap(bmp, maxOf(1, (bmp.width * s).toInt()), maxOf(1, (bmp.height * s).toInt()), true) else bmp
-            val px = IntArray(b.width * b.height); b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
-            Triple(px, b.width, b.height)
+            var b: Bitmap = bmp
+            try {
+                val s = minOf(1f, 1280f / maxOf(bmp.width, bmp.height))
+                if (s < 1f) b = Bitmap.createScaledBitmap(bmp, maxOf(1, (bmp.width * s).toInt()), maxOf(1, (bmp.height * s).toInt()), true)
+                val px = IntArray(b.width * b.height); b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+                Triple(px, b.width, b.height)
+            } finally { if (b !== bmp) b.recycle(); bmp.recycle() }
         }.getOrNull() }
     }
 
@@ -159,7 +174,7 @@ class RotoscopeLoader(private val context: Context) {
         val bmp: Bitmap = (if (Build.VERSION.SDK_INT >= 28) runCatching { mr.getFrameAtIndex(n - 1) }.getOrNull() else null)
             ?: (if (Build.VERSION.SDK_INT >= 27) runCatching { mr.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, 1024, 1024) }.getOrNull() else null)
             ?: runCatching { mr.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST) }.getOrNull() ?: return null
-        small(bmp)
+        try { small(bmp) } finally { bmp.recycle() }
     }.getOrNull()
 
     private fun movieFps(mr: MediaMetadataRetriever): Long {
@@ -198,7 +213,7 @@ class RotoscopeLoader(private val context: Context) {
         val copy = Triple(px.copyOf(), w, h)
         synchronized(cache) { cache[key(Rotoscope.Kind.IMAGE, listOf(uri), 1)] = copy }
         r.replaceFile(uri); r.pixW = w; r.pixH = h
-        worker.execute {
+        execute {
             runCatching {
                 val bmp = Bitmap.createBitmap(copy.first, w, h, Bitmap.Config.ARGB_8888)
                 file.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
@@ -245,19 +260,26 @@ internal fun rememberRotoscopePickers(controller: EditorController, context: Con
 private fun importMedia(controller: EditorController, context: Context, uri: Uri, changed: () -> Unit) {
         val r = controller.rotoscope
         val loader = controller.rotoscopeLoader
-        if (context.contentResolver.getType(uri)?.startsWith("video") == true) {
-            val n = loader?.movieFrames(uri) ?: 0
-            if (n <= 0) { toast(context, "Couldn't read this video on this phone"); return }
-            r.set(Rotoscope.Kind.MOVIE, listOf(uri.toString()), n)
-            // the clip starts on the current frame and the animation grows to hold it (trim it in the sheet)
-            r.start = controller.animation.currentFrame
-            if (controller.animation.sceneEnd < r.start + n - 1) controller.animation.setSceneEnd(r.start + n - 1)
-            changed()
-            loader?.decodeAsync(r, 1) { if (loader.cached(r, 1) == null) toast(context, "Couldn't decode this video's frames") else changed() }
-        } else {
-            r.set(Rotoscope.Kind.IMAGE, listOf(uri.toString()), 1)
-            if (loader?.frame(r, 1) == null) { r.clear(); toast(context, "Couldn't open this photo (format not supported)") }
-            changed()
+        // the type lookup, the video probe and the photo decode block on files: off the main thread, the reference is set back on it
+        inBackground(Pair(false, 0), {
+            val video = context.contentResolver.getType(uri)?.startsWith("video") == true
+            Pair(video, if (video) loader?.movieFrames(uri) ?: 0 else 0)
+        }) { (video, n) ->
+            if (video) {
+                if (n <= 0) { toast(context, "Couldn't read this video on this phone"); return@inBackground }
+                r.set(Rotoscope.Kind.MOVIE, listOf(uri.toString()), n)
+                // the clip starts on the current frame and the animation grows to hold it (trim it in the sheet)
+                r.start = controller.animation.currentFrame
+                if (controller.animation.sceneEnd < r.start + n - 1) controller.animation.setSceneEnd(r.start + n - 1)
+                changed()
+                loader?.decodeAsync(r, 1) { if (loader.cached(r, 1) == null) toast(context, "Couldn't decode this video's frames") else changed() }
+            } else {
+                r.set(Rotoscope.Kind.IMAGE, listOf(uri.toString()), 1)
+                inBackground(null as Triple<IntArray, Int, Int>?, { loader?.frame(r, 1) }) { img ->
+                    if (img == null) { r.clear(); toast(context, "Couldn't open this photo (format not supported)") }
+                    changed()
+                }
+            }
         }
 }
 

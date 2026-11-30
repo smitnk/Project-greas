@@ -18,6 +18,8 @@ struct ListBase;
  * shaders as ESSL 3.10) or 0 (not supported). Needs a current context. */
 int pg_gles_api(void);
 void pg_gles_api_reset(void);
+/* While set, GPU_*_free skip glDelete* (the GL names belong to a lost context) but still free CPU data. */
+void pg_gpu_gles_set_context_lost(int lost);
 /* Diagnostics: compile + link every engine shader, "N/M shaders compile" and each failure. */
 const char *pg_gles_shader_report(void);
 

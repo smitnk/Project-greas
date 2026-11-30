@@ -191,6 +191,8 @@ static int open_gesture(PGToolSession *s, struct bGPdata *gpd, int tool, const f
     ds.strength_curve = param(p, n, PG_DRAW_P_STRENGTH_CURVE, 1);
     ds.active_smooth = param(p, n, PG_DRAW_P_ACTIVE_SMOOTH, 0.35f); /* ACTIVE_SMOOTH, Pencil preset */
     ds.input_samples = (int)param(p, n, PG_DRAW_P_INPUT_SAMPLES, 0);
+    if (ds.input_samples < 0) ds.input_samples = 0; /* samples = MAX - input + 1 must stay >= 1 */
+    if (ds.input_samples > 10) ds.input_samples = 10; /* GP_MAX_INPUT_SAMPLES */
     ds.lazy_enabled = param(p, n, PG_DRAW_P_LAZY, 0) != 0.0f;
     ds.smooth_stroke_radius = param(p, n, PG_DRAW_P_LAZY_RADIUS, 0);
     /* RNA smooth_stroke_factor 0.5..0.99, smooth_stroke_radius 10..200 UI px (the app sends device px,

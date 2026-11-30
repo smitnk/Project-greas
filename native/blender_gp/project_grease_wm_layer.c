@@ -3,6 +3,7 @@
  * Exec bodies follow Blender's; the context's active layer is BKE_gpencil_layer_active_get(). */
 #include <math.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "BLI_listbase.h"
@@ -157,7 +158,7 @@ static int exec_image_to_gp(PGOpContext *C, const float *props, int n)
   const float size = n > 2 ? props[2] : 0.0f;
   const float ox = n > 3 ? props[3] : 0.0f, oy = n > 4 ? props[4] : 0.0f;
   const bool mask = prop_i(props, n, 5, 0) != 0;
-  if (img_x < 1 || img_y < 1 || !(size > 0.0f) || n < 6 + img_x * img_y * 4 || pg_gp_material_ensure_slot == NULL)
+  if (img_x < 1 || img_y < 1 || !(size > 0.0f) || n < 6 || (uint64_t)img_x * (uint64_t)img_y * 4u > (uint64_t)(n - 6) || pg_gp_material_ensure_slot == NULL)
     return PG_OPERATOR_CANCELLED;
   const float *px = props + 6;
   bGPdata *gpd = C->gpd;
@@ -170,12 +171,14 @@ static int exec_image_to_gp(PGOpContext *C, const float *props, int n)
   ma->gp_style->mode = GP_MATERIAL_MODE_SQUARE;
   ma->gp_style->stroke_rgba[0] = ma->gp_style->stroke_rgba[1] = ma->gp_style->stroke_rgba[2] = 1.0f;
   bGPDlayer *gpl = BKE_gpencil_layer_addnew(gpd, "Image Layer", true, false);
+  if (gpl == NULL) return PG_OPERATOR_CANCELLED;
   bGPDframe *gpf = BKE_gpencil_frame_addnew(gpl, C->cfra);
-  if (gpl == NULL || gpf == NULL) return PG_OPERATOR_CANCELLED;
+  if (gpf == NULL) return PG_OPERATOR_CANCELLED;
   gpl->actframe = gpf;
   for (int row = 0; row < img_y; row++) {
     /* Blender's size * 1000 is its pixel factor; the app's thickness is canvas units: one pixel wide */
     bGPDstroke *gps = BKE_gpencil_stroke_add(gpf, slot, img_x, (short)fminf(fmaxf(1.0f, size), 32000.0f), false);
+    if (gps == NULL || gps->points == NULL) continue;
     for (int col = 0; col < img_x; col++) {
       const float *color = px + (row * img_x + col) * 4;
       bGPDspoint *pt = &gps->points[col];

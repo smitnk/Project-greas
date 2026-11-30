@@ -46,30 +46,41 @@ internal fun writePng(context: Context, uri: Uri, argb: IntArray, width: Int, he
  * Animated GIF of the project's frame range (project settings start..end, fps; holds show the
  * previous keyframe), each frame rendered offscreen like PNG export. Returns the number of frames.
  */
-internal fun writeGif(context: Context, uri: Uri, controller: EditorController, transparent: Boolean, dither: Boolean = false): Int = runCatching {
+internal fun writeGif(context: Context, uri: Uri, controller: EditorController, transparent: Boolean, dither: Boolean = false, onDone: (Int) -> Unit) {
+    val w = controller.document.canvasWidth; val h = controller.document.canvasHeight; val fps = controller.projectSettings.fps
+    var out: java.io.OutputStream? = null
+    var gif: GifEncoder? = null
     var frames = 0
-    context.contentResolver.openOutputStream(uri)?.use { out ->
-        val gif = GifEncoder(java.io.BufferedOutputStream(out), controller.document.canvasWidth, controller.document.canvasHeight,
-            controller.projectSettings.fps, dither)
-        gif.begin()
-        val ok = controller.renderExportFrames(transparent) { _, px -> gif.addFrame(px); frames++ }
-        gif.finish()
-        if (!ok) frames = 0
+    // frames are rendered here (GL context); quantising, encoding and the SAF stream run on the worker
+    val worker = FrameWorker()
+    worker.submit {
+        out = context.contentResolver.openOutputStream(uri)?.let { java.io.BufferedOutputStream(it) } ?: error("no output stream")
+        gif = GifEncoder(out!!, w, h, fps, dither).also { it.begin() }
     }
-    frames
-}.getOrDefault(0)
+    val ok = try { controller.renderExportFrames(transparent) { _, px -> worker.submit { gif!!.addFrame(px); frames++ } } } catch (e: Exception) { false }
+    worker.finish({
+        val good = ok && worker.failure == null
+        runCatching { if (good) gif?.finish() }.onFailure { frames = 0 }
+        runCatching { out?.close() }
+        if (good) frames else 0
+    }) { n -> runOnMain { onDone(n) } }
+}
 
 /** PNG sequence (name_0001.png ...) of the project's frame range into a SAF folder; files written. */
-internal fun writePngSequence(context: Context, tree: Uri, controller: EditorController, transparent: Boolean): Int {
+internal fun writePngSequence(context: Context, tree: Uri, controller: EditorController, transparent: Boolean, onDone: (Int) -> Unit) {
     val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-    var written = 0
-    controller.renderExportFrames(transparent) { item, px ->
-        val target = runCatching {
-            DocumentsContract.createDocument(context.contentResolver, parent, "image/png", item.fileName)
-        }.getOrNull()
-        if (target != null && writePng(context, target, px, controller.document.canvasWidth, controller.document.canvasHeight)) written++
-    }
-    return written
+    val w = controller.document.canvasWidth; val h = controller.document.canvasHeight
+    val written = java.util.concurrent.atomic.AtomicInteger(0)
+    val worker = FrameWorker()
+    try {
+        controller.renderExportFrames(transparent) { item, px ->
+            worker.submit {
+                val target = runCatching { DocumentsContract.createDocument(context.contentResolver, parent, "image/png", item.fileName) }.getOrNull()
+                if (target != null && writePng(context, target, px, w, h)) written.incrementAndGet()
+            }
+        }
+    } catch (e: Exception) { }
+    worker.finish({ written.get() }) { n -> runOnMain { onDone(n) } }
 }
 
 /**
@@ -114,18 +125,25 @@ fun ExportDialog(controller: EditorController, context: Context, onDismiss: () -
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         controller.afterReattach {
-            val ok = runCatching {
-                val pages = controller.exportPages(frames, includeAnnotations, exportOptions)
-                if (pages.isEmpty()) com.smitnk.projectgrease.CrashLog.noteSlow("export: no pages for frames $frames")
-                val bytes = if (pages.isEmpty()) ByteArray(0)
-                    else if (pdf) VectorExport.toPdf(pages) else VectorExport.toSvg(pages.first()).toByteArray(Charsets.UTF_8)
-                val written = pages.isNotEmpty() && writeBytes(uri, bytes)
-                com.smitnk.projectgrease.CrashLog.noteSlow("export ${if (pdf) "pdf" else "svg"}: ${pages.size} pages, " +
-                    "${pages.sumOf { p -> p.layers.size }} layers, ${bytes.size} bytes, written=$written to $uri")
-                written
-            }.onFailure { com.smitnk.projectgrease.CrashLog.noteSlow("export failed: ${it.stackTraceToString().take(1500)}") }.getOrDefault(false)
-            toast(if (ok) "Exported" else "Export failed")
-            if (ok) onDismiss()
+            // the pages are read from the engine here; building the file and writing it run off the main thread
+            val pages = runCatching { controller.exportPages(frames, includeAnnotations, exportOptions) }
+                .onFailure { com.smitnk.projectgrease.CrashLog.noteSlow("export failed: ${it.stackTraceToString().take(1500)}") }.getOrNull()
+            if (pages == null) { toast("Export failed"); return@afterReattach }
+            val asPdf = pdf
+            inBackground(false, {
+                runCatching {
+                    if (pages.isEmpty()) com.smitnk.projectgrease.CrashLog.noteSlow("export: no pages for frames $frames")
+                    val bytes = if (pages.isEmpty()) ByteArray(0)
+                        else if (asPdf) VectorExport.toPdf(pages) else VectorExport.toSvg(pages.first()).toByteArray(Charsets.UTF_8)
+                    val written = pages.isNotEmpty() && writeBytes(uri, bytes)
+                    com.smitnk.projectgrease.CrashLog.noteSlow("export ${if (asPdf) "pdf" else "svg"}: ${pages.size} pages, " +
+                        "${pages.sumOf { p -> p.layers.size }} layers, ${bytes.size} bytes, written=$written to $uri")
+                    written
+                }.onFailure { com.smitnk.projectgrease.CrashLog.noteSlow("export failed: ${it.stackTraceToString().take(1500)}") }.getOrDefault(false)
+            }) { ok ->
+                toast(if (ok) "Exported" else "Export failed")
+                if (ok) onDismiss()
+            }
         }
     }
     val pngFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
@@ -134,36 +152,50 @@ fun ExportDialog(controller: EditorController, context: Context, onDismiss: () -
             val w = controller.document.canvasWidth
             val h = controller.document.canvasHeight
             val pixels = controller.exportCanvasPixels(transparent)
-            val ok = pixels != null && writePng(context, uri, pixels, w, h)
-            com.smitnk.projectgrease.CrashLog.noteSlow("export png ${w}x$h: pixels=${pixels != null} ok=$ok")
-            toast(if (ok) "Exported PNG ${w}×$h" else "PNG export failed")
-            if (ok) onDismiss()
+            inBackground(false, { pixels != null && writePng(context, uri, pixels, w, h) }) { ok ->
+                com.smitnk.projectgrease.CrashLog.noteSlow("export png ${w}x$h: pixels=${pixels != null} ok=$ok")
+                toast(if (ok) "Exported PNG ${w}×$h" else "PNG export failed")
+                if (ok) onDismiss()
+            }
         }
     }
     val gifFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/gif")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         controller.afterReattach {
-            val n = writeGif(context, uri, controller, transparent, dither)
-            toast(if (n > 0) "Exported GIF, $n frames" else "GIF export failed")
-            if (n > 0) onDismiss()
+            writeGif(context, uri, controller, transparent, dither) { n ->
+                toast(if (n > 0) "Exported GIF, $n frames" else "GIF export failed")
+                if (n > 0) onDismiss()
+            }
         }
     }
     val mp4File = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("video/mp4")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         controller.afterReattach {
-            val n = runCatching {
-                context.contentResolver.openFileDescriptor(uri, "rw")?.use { VideoExport.exportToDescriptor(controller, it.fileDescriptor) } ?: 0
-            }.onFailure { com.smitnk.projectgrease.CrashLog.noteSlow("mp4 export failed: ${it.stackTraceToString().take(1500)}") }.getOrDefault(0)
-            toast(if (n > 0) "Exported MP4, $n frames" else "MP4 export failed")
-            if (n > 0) onDismiss()
+            var pfd: android.os.ParcelFileDescriptor? = null
+            runCatching {
+                VideoExport.exportAsync(controller, {
+                    runCatching { context.contentResolver.openFileDescriptor(uri, "rw")?.also { pfd = it }
+                        ?.let { android.media.MediaMuxer(it.fileDescriptor, android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4) } }
+                        .onFailure { com.smitnk.projectgrease.CrashLog.noteSlow("mp4 export failed: ${it.stackTraceToString().take(1500)}") }.getOrNull()
+                }, { runCatching { pfd?.close() } }) { n ->
+                    runOnMain {
+                        toast(if (n > 0) "Exported MP4, $n frames" else "MP4 export failed")
+                        if (n > 0) onDismiss()
+                    }
+                }
+            }.onFailure {
+                com.smitnk.projectgrease.CrashLog.noteSlow("mp4 export failed: ${it.stackTraceToString().take(1500)}")
+                toast("MP4 export failed")
+            }
         }
     }
     val sequenceFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
         if (tree == null) return@rememberLauncherForActivityResult
         controller.afterReattach {
-            val n = writePngSequence(context, tree, controller, transparent)
-            toast(if (n > 0) "Exported $n PNG files" else "PNG sequence export failed")
-            if (n > 0) onDismiss()
+            writePngSequence(context, tree, controller, transparent) { n ->
+                toast(if (n > 0) "Exported $n PNG files" else "PNG sequence export failed")
+                if (n > 0) onDismiss()
+            }
         }
     }
     val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
@@ -171,16 +203,20 @@ fun ExportDialog(controller: EditorController, context: Context, onDismiss: () -
         controller.afterReattach {
             val pages = controller.exportPages(frames, includeAnnotations, exportOptions)
             val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-            var written = 0
-            for (page in pages) {
-                val name = "%s_%04d.svg".format(baseName.replace(Regex("[^A-Za-z0-9._-]"), "_"), page.frame)
-                val target = runCatching {
-                    DocumentsContract.createDocument(context.contentResolver, parent, "image/svg+xml", name)
-                }.getOrNull() ?: continue
-                if (writeBytes(target, VectorExport.toSvg(page).toByteArray(Charsets.UTF_8))) written++
+            inBackground(0, {
+                var written = 0
+                for (page in pages) {
+                    val name = "%s_%04d.svg".format(baseName.replace(Regex("[^A-Za-z0-9._-]"), "_"), page.frame)
+                    val target = runCatching {
+                        DocumentsContract.createDocument(context.contentResolver, parent, "image/svg+xml", name)
+                    }.getOrNull() ?: continue
+                    if (writeBytes(target, VectorExport.toSvg(page).toByteArray(Charsets.UTF_8))) written++
+                }
+                written
+            }) { written ->
+                toast(if (written == pages.size && pages.isNotEmpty()) "Exported $written files" else "Exported $written of ${pages.size} files")
+                if (written > 0) onDismiss()
             }
-            toast(if (written == pages.size && pages.isNotEmpty()) "Exported $written files" else "Exported $written of ${pages.size} files")
-            if (written > 0) onDismiss()
         }
     }
 

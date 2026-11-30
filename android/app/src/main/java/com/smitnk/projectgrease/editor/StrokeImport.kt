@@ -37,10 +37,10 @@ object StrokeImport {
         return Fit(scale, (canvasW - w * scale) * 0.5f, (canvasH - h * scale) * 0.5f, srcX, srcY)
     }
 
-    private val VIEW_BOX = Regex("""viewBox\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
+    private val VIEW_BOX = Regex("""viewBox\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
     private val SVG_TAG = Regex("""<svg\b[^>]*>""", RegexOption.IGNORE_CASE)
     private fun attr(tag: String, name: String) =
-        Regex("""\b$name\s*=\s*"\s*([-+]?[0-9]*\.?[0-9]+)""").find(tag)?.groupValues?.get(1)?.toFloatOrNull()
+        Regex("""\b$name\s*=\s*["']\s*([-+]?[0-9]*\.?[0-9]+)""").find(tag)?.groupValues?.get(1)?.toFloatOrNull()
 
     /**
      * The SVG's user-space rectangle (minX, minY, width, height): its viewBox, else width/height

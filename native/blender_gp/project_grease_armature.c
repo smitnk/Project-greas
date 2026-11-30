@@ -82,9 +82,21 @@ static void fcurve_free(FCurve *fcu)
   MEM_freeN(fcu);
 }
 
+#define PG_ARM_REGISTRY 8
+static struct {
+  const bGPdata *gpd;
+  const PGArmature *arm;
+} g_registry[PG_ARM_REGISTRY];
+
 void pg_arm_free(PGArmature *a)
 {
   if (!a) return;
+  for (int i = 0; i < PG_ARM_REGISTRY; i++) {
+    if (g_registry[i].arm == a) {
+      g_registry[i].gpd = NULL;
+      g_registry[i].arm = NULL;
+    }
+  }
   BLI_freelistN(&a->edbo);
   pg_bke_armature_bonelist_free(&a->arm.bonebase);
   pg_bke_pose_free(&a->pose);
@@ -1284,12 +1296,6 @@ int pg_arm_bind_layer(const PGArmature *a, bGPdata *gpd, bGPDlayer *gpl, bGPDfra
   return pg_bke_gpencil_vgroup_calc_from_armature(
       gpd, gpl, actframe, is_multiedit, &a->arm, &a->pose, mat, mode == 1 ? 0 : 1, 0.10f, 0.8f);
 }
-
-#define PG_ARM_REGISTRY 8
-static struct {
-  const bGPdata *gpd;
-  const PGArmature *arm;
-} g_registry[PG_ARM_REGISTRY];
 
 void pg_arm_register(const bGPdata *gpd, const PGArmature *a)
 {

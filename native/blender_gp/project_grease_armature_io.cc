@@ -83,7 +83,9 @@ struct JValue {
   double n(const char *k, double def) const
   {
     const JValue *v = get(k);
-    return v && v->kind == NUM ? v->num : def;
+    if (!v || v->kind != NUM || !std::isfinite(v->num)) return def;
+    /* Clamped so the (int)/(short)/(char) casts at the call sites are never out of range (UB). */
+    return std::min(2.0e9, std::max(-2.0e9, v->num));
   }
 };
 
@@ -140,7 +142,7 @@ struct JParser {
     if (!strncmp(p, "null", 4)) { out.kind = JValue::NUL; p += 4; return true; }
     char *end = nullptr;
     out.num = std::strtod(p, &end);
-    if (end == p) return false;
+    if (end == p || !std::isfinite(out.num)) return false; /* strtod accepts nan/inf and overflows to inf */
     out.kind = JValue::NUM;
     p = end;
     return true;
@@ -189,7 +191,7 @@ void read_vec(const JValue *v, float *dst, int n)
 {
   if (!v || v->kind != JValue::ARR) return;
   for (int i = 0; i < n && i < (int)v->arr.size(); i++) {
-    if (v->arr[i].kind == JValue::NUM) dst[i] = (float)v->arr[i].num;
+    if (v->arr[i].kind == JValue::NUM && std::isfinite((float)v->arr[i].num)) dst[i] = (float)v->arr[i].num;
   }
 }
 
@@ -511,6 +513,8 @@ PGArmature *pg_arm_from_json(const char *json)
 
   PGArmature *a = pg_arm_new();
   std::vector<EditBone *> list;
+  std::vector<const JValue *> jlist; /* parallel to list: non-object entries are skipped above, so
+                                        bones->arr[i] does not match list[i] */
   for (const JValue &jb : bones->arr) {
     if (jb.kind != JValue::OBJ) continue;
     EditBone *eb = pg_bke_ebone_add(&a->arm, read_str(jb.get("name")).c_str()); /* unique, defaults */
@@ -529,9 +533,10 @@ PGArmature *pg_arm_from_json(const char *json)
     eb->layer = (int)jb.n("layer", eb->layer);
     read_bbone(jb.get("bbone"), eb);
     list.push_back(eb);
+    jlist.push_back(&jb);
   }
   for (size_t i = 0; i < list.size(); i++) {
-    const int parent = (int)bones->arr[i].n("parent", -1);
+    const int parent = (int)jlist[i]->n("parent", -1);
     /* only earlier-or-later valid indices that do not make a cycle */
     if (parent >= 0 && parent < (int)list.size() && parent != (int)i) {
       bool cycle = false;

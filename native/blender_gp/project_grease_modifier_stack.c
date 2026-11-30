@@ -335,10 +335,10 @@ static void pg_length_random_facs(const PGModContext *ctx, const float *p, bGPDs
   seed += BLI_hash_string(PG_MOD_OBJECT_NAME);        /* ADAPTED: ob->id.name + 2 */
   seed += BLI_hash_string(pg_mod_name(PG_MOD_LENGTH)); /* ADAPTED: md->name */
   if (p[PG_P_LENGTH_USE_RANDOM] != 0.0f) {
-    seed += ctx->cfra / (int)p[PG_P_LENGTH_STEP];
+    seed += ctx->cfra / max_ii((int)p[PG_P_LENGTH_STEP], 1); /* step 0 would trap (SIGFPE) */
   }
   float rand_offset = BLI_hash_int_01(seed);
-  int rnd_index = BLI_findindex(&ctx->gpf->strokes, gps);
+  int rnd_index = (ctx->gpf != NULL) ? BLI_findindex(&ctx->gpf->strokes, gps) : 0;
   const uint primes[2] = {2, 3};
   double offset[2] = {0.0f, 0.0f};
   double r[2];
@@ -371,6 +371,9 @@ static void pg_deform_noise(const PGModContext *ctx, const float *p, bGPDstroke 
   local.flag = GP_NOISE_FULL_STROKE | (p[PG_P_NOISE_USE_RANDOM] != 0.0f ? GP_NOISE_USE_RANDOM : 0);
   NoiseGpencilModifierData *mmd = &local;
   bGPDframe *gpf = ctx->gpf;
+  if (gpf == NULL) {
+    return;
+  }
   if (mmd->step < 1) {
     return; /* ADAPTED: Blender's UI keeps step >= 1; the code below divides by it. */
   }
@@ -539,6 +542,9 @@ static void pg_deform_offset(const PGModContext *ctx, const float *p, bGPDstroke
   OffsetGpencilModifierData *mmd = &local;
   bGPDlayer *gpl = ctx->gpl;
   bGPDframe *gpf = ctx->gpf;
+  if (gpf == NULL) {
+    return;
+  }
   bGPdata *gpd = ctx->gpd; /* ADAPTED: ob->data */
   const int def_nr = -1;   /* ADAPTED: no vertex groups */
 

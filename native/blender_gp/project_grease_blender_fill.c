@@ -150,7 +150,7 @@ typedef struct tGPDfill {
   PGFillIma *ima;
   int fill_leak;
   BLI_Stack *stack;
-  short sbuffer_used;
+  int sbuffer_used; /* int: an area over 32767 pixels wrapped the short count (Blender: short) */
   void *sbuffer;
 } tGPDfill;
 
@@ -1451,7 +1451,7 @@ static int gpencil_points_from_stack(tGPDfill *tgpf)
     return 0;
   }
 
-  tgpf->sbuffer_used = (short)totpoints;
+  tgpf->sbuffer_used = totpoints;
   tgpf->sbuffer = MEM_callocN(sizeof(tGPspoint) * totpoints, __func__);
 
   point2D = tgpf->sbuffer;
@@ -1576,12 +1576,17 @@ int pg_fill_raster(float *rgba, int w, int h, int seed_x, int seed_y, float poin
     if (totpoints > 0) {
       totpoints = tgpf.sbuffer_used;
       float *xy = malloc(sizeof(float[2]) * (size_t)totpoints);
-      const tGPspoint *pt = tgpf.sbuffer;
-      for (int i = 0; i < totpoints; i++) {
-        xy[i * 2] = pt[i].m_xy[0];
-        xy[i * 2 + 1] = pt[i].m_xy[1];
+      if (xy == NULL) {
+        totpoints = 0;
       }
-      *r_xy = xy;
+      else {
+        const tGPspoint *pt = tgpf.sbuffer;
+        for (int i = 0; i < totpoints; i++) {
+          xy[i * 2] = pt[i].m_xy[0];
+          xy[i * 2 + 1] = pt[i].m_xy[1];
+        }
+        *r_xy = xy;
+      }
     }
     MEM_SAFE_FREE(tgpf.sbuffer);
   }
@@ -1619,7 +1624,8 @@ static void gpencil_create_extensions_radius(tGPDfill *tgpf)
       sub_v3_v3v3(tan2, &pt2->x, &pt1->x);
       d2 = normalize_v3(tan2);
       total_length += d2;
-      if (i > 1) {
+      /* coincident points make d1/d2 0: k becomes inf/NaN and a bogus extension is added */
+      if (i > 1 && min_ff(d1, d2) > 1e-6f) {
         float curvature[3];
         sub_v3_v3v3(curvature, tan2, tan1);
         float k = normalize_v3(curvature);
@@ -1668,6 +1674,9 @@ static void gpencil_create_extensions_radius(tGPDfill *tgpf)
     {
       /* Don't check distance to temporary extensions. */
       if ((gps2->flag & GP_STROKE_NOFILL) && (gps2->flag & GP_STROKE_TAG)) {
+        continue;
+      }
+      if (gps2->points == NULL || gps2->totpoints < 1) {
         continue;
       }
 

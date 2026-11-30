@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <GLES2/gl2.h>
+#include <EGL/egl.h>
 #if defined(__has_include)
 #if __has_include(<android/log.h>)
 #include <android/log.h>
@@ -483,10 +484,12 @@ void draw_vertices(const std::vector<Vertex>&v,const float color[4],bool blend=t
   glEnableVertexAttribArray((GLuint)g_cfg->gl.position);
   glVertexAttribPointer((GLuint)g_cfg->gl.position,2,GL_FLOAT,GL_FALSE,sizeof(Vertex),nullptr);
   glUniform4f(color_loc,color[0],color[1],color[2],color[3]);
+  glBlendEquation(GL_FUNC_ADD); // an engine pass may have left GL_FUNC_REVERSE_SUBTRACT
   if(g_draw_mode==DRAW_REVEALAGE){glEnable(GL_BLEND);glBlendFunc(GL_ZERO,GL_ONE_MINUS_SRC_ALPHA);}
   else if(g_draw_mode==DRAW_INVERT){glEnable(GL_BLEND);glBlendFunc(GL_ONE_MINUS_DST_COLOR,GL_ZERO);}
   else if(g_draw_mode==DRAW_PREMULT){glEnable(GL_BLEND);glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);}
   else if(blend){glEnable(GL_BLEND);glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);}
+  else glDisable(GL_BLEND); // an opaque pass must not inherit blending left on by an earlier draw
   glDrawArrays(GL_TRIANGLES,0,(GLsizei)v.size());
   if(blend||g_draw_mode!=DRAW_NORMAL)glDisable(GL_BLEND);
   if(masked){glBindTexture(GL_TEXTURE_2D,0);}
@@ -1311,8 +1314,9 @@ void draw_reference_slot(const RefSlot&r,int w,int h){
   glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,r.tex);
   glUniform1i(glGetUniformLocation(g_cfg->gl.ref_prog,"u_tex"),0);
   glUniform1f(glGetUniformLocation(g_cfg->gl.ref_prog,"u_a"),r.opacity);
-  glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+  glBlendEquation(GL_FUNC_ADD);glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
   glDrawArrays(GL_TRIANGLES,0,6);
+  glDisable(GL_BLEND);
   glDisableVertexAttribArray(0);glBindBuffer(GL_ARRAY_BUFFER,0);glBindTexture(GL_TEXTURE_2D,0);glUseProgram(0);
 }
 void draw_reference(int w,int h){for(int i=0;i<g_cfg->gl.ref_count;i++)if(slot_shown(g_cfg->gl.refs[i]))draw_reference_slot(g_cfg->gl.refs[i],w,h);}
@@ -2067,11 +2071,27 @@ extern "C" int project_grease_android_present_engine_healthy(){return g_engine_f
 extern "C" void project_grease_android_present_engine_reset(){engine_clear_latch();}
 extern "C" int project_grease_android_present_selftest_runs(){return g_selftest_runs;}
 extern "C" long project_grease_android_present_engine_finishes(){return g_engine_finishes;}
+extern "C" __attribute__((weak)) void pg_gpu_gles_set_context_lost(int lost);
+/* Frees a GpencilBatchCache (runtime.gpencil_cache of the presenter's gpd copies) through Blender's own free. */
+static void free_batch_cache(void*&cache){
+  if(cache&&DRW_gpencil_batch_cache_free){
+    bGPdata tmp;std::memset(&tmp,0,sizeof(tmp));
+    tmp.runtime.gpencil_cache=static_cast<GpencilBatchCache*>(cache);
+    DRW_gpencil_batch_cache_free(&tmp);
+  }
+  cache=nullptr;
+}
 static void present_reset_impl(bool alive){
   engine_clear_latch();g_engine_finish_next=true;
   // the engine and its stroke cache belong to this context too: a new context rebuilds them
   // shortcut: the old GpencilBatchCache CPU memory leaks once per context; free it with a gpd once one is at hand here
+  // the engine's and the live stroke's batch caches own GPU buffers (VBO / IBO / VAO) and CPU memory: free
+  // them through Blender's own free while the GL layer still works. On a lost context the context-lost
+  // flag makes that free CPU-only (pg_gp_engine_context_lost clears it again below).
+  if(!alive&&pg_gpu_gles_set_context_lost)pg_gpu_gles_set_context_lost(1);
+  free_batch_cache(g_engine_batch_cache);free_batch_cache(g_live_batch_cache);
   if(alive){if(pg_gp_engine_reset)pg_gp_engine_reset();}else if(pg_gp_engine_context_lost)pg_gp_engine_context_lost();
+  else if(pg_gpu_gles_set_context_lost)pg_gpu_gles_set_context_lost(0);
   g_engine_batch_cache=nullptr;g_live_batch_cache=nullptr;g_engine_drawn_revision=~0ull;g_engine_drawn_frame=-1;g_engine_drawn_frames.clear();
 if(alive&&g_cfg->gl.vbo)glDeleteBuffers(1,&g_cfg->gl.vbo);if(alive&&g_cfg->gl.program)glDeleteProgram(g_cfg->gl.program);g_cfg->gl.vbo=0;g_cfg->gl.program=0;g_cfg->gl.position=-1;g_cfg->gl.color=-1;
   if(alive&&g_cfg->gl.mask_program)glDeleteProgram(g_cfg->gl.mask_program);if(alive&&g_cfg->gl.mask_tex)glDeleteTextures(1,&g_cfg->gl.mask_tex);if(alive&&g_cfg->gl.mask_fbo)glDeleteFramebuffers(1,&g_cfg->gl.mask_fbo);
@@ -2086,11 +2106,12 @@ if(alive&&g_cfg->gl.vbo)glDeleteBuffers(1,&g_cfg->gl.vbo);if(alive&&g_cfg->gl.pr
   // (GL_INVALID_VALUE at "reference image" every frame and no picture until the app restarted)
   if(alive&&g_cfg->gl.ref_prog)glDeleteProgram(g_cfg->gl.ref_prog);if(alive&&g_cfg->gl.ref_vbo)glDeleteBuffers(1,&g_cfg->gl.ref_vbo);g_cfg->gl.ref_prog=0;g_cfg->gl.ref_vbo=0;
   for(auto&r:g_cfg->gl.refs){if(alive&&r.tex)glDeleteTextures(1,&r.tex);if(alive&&r.spare)glDeleteTextures(1,&r.spare);r=RefSlot{};}
-  if(alive&&g_v3d.grid_prog)glDeleteProgram(g_v3d.grid_prog);if(alive&&g_v3d.grid_vbo)glDeleteBuffers(1,&g_v3d.grid_vbo);g_v3d.grid_prog=0;g_v3d.grid_vbo=0;
+  if(alive&&grid_gl().prog)glDeleteProgram(grid_gl().prog);if(alive&&grid_gl().vbo)glDeleteBuffers(1,&grid_gl().vbo);
+  if(alive){grid_gl()=GridGL{};}else g_grid_by_ctx.clear(); // lost: the dead context's names are forgotten, never deleted
   // bone programs / buffers (android_gp_armature_overlay.inc) were kept: the next context drew no bones
   if(alive){const GLuint p[3]={g_arm.solid,g_arm.outline,g_arm.stick};for(GLuint q:p)if(q)glDeleteProgram(q);
-    const GLuint vb[3]={g_arm.solid_vbo,g_arm.outline_vbo,g_arm.stick_vbo};glDeleteBuffers(3,vb);}
-  g_arm=ArmGL{};
+    const GLuint vb[5]={g_arm.solid_vbo,g_arm.outline_vbo,g_arm.stick_vbo,g_arm.box_solid_vbo,g_arm.box_outline_vbo};glDeleteBuffers(5,vb);}
+  if(alive)g_arm=ArmGL{};else g_arm_by_ctx.clear();
   if(alive)project_grease_fx_reset();else project_grease_fx_context_lost();}
 extern "C" void* project_grease_android_present_config_new(){return new PresentConfig();}
 extern "C" void project_grease_android_present_config_free(void*cfg){if(cfg==g_cfg)g_cfg=&g_default_cfg;delete static_cast<PresentConfig*>(cfg);}
@@ -2103,7 +2124,7 @@ extern "C" void project_grease_android_present_reset(){present_reset_impl(true);
 extern "C" int project_grease_android_present_trim(int all){
   int n=pg_gp_engine_trim_pool?pg_gp_engine_trim_pool(all):0;
   OpenStrokeCache&c=g_cfg->gl.open_cache;
-  if(all&&c.tex){glDeleteTextures(1,&c.tex);c=OpenStrokeCache{};n++;}
+  if(all&&c.tex){glDeleteTextures(1,&c.tex);if(c.program)glDeleteProgram(c.program);if(c.vbo)glDeleteBuffers(1,&c.vbo);c=OpenStrokeCache{};n++;}
   return n;}
 /* The EGL context was lost (EGL_CONTEXT_LOST / GPU reset): drop every GL id and cache WITHOUT calling
  * GL (the names belong to a dead context), so everything is rebuilt lazily in the next context. */

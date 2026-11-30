@@ -138,25 +138,29 @@ static bool gpencil_check_collision(bGPDstroke *gps,
   return hit;
 }
 
-static void gpencil_copy_points(
-    bGPDstroke *gps, bGPDspoint *pt, bGPDspoint *pt_final, int i, int i2)
+static void gpencil_copy_points(bGPDstroke *gps,
+                                bGPDspoint *pt,
+                                bGPDspoint *pt_final,
+                                const MDeformVert *src_dvert,
+                                int i,
+                                int i2)
 {
   /* don't copy same point */
-  if (i == i2) {
-    return;
+  if (i != i2) {
+    copy_v3_v3(&pt_final->x, &pt->x);
+    pt_final->pressure = pt->pressure;
+    pt_final->strength = pt->strength;
+    pt_final->time = pt->time;
+    pt_final->flag = pt->flag;
+    pt_final->uv_fac = pt->uv_fac;
+    pt_final->uv_rot = pt->uv_rot;
+    copy_v4_v4(pt_final->vert_color, pt->vert_color);
   }
 
-  copy_v3_v3(&pt_final->x, &pt->x);
-  pt_final->pressure = pt->pressure;
-  pt_final->strength = pt->strength;
-  pt_final->time = pt->time;
-  pt_final->flag = pt->flag;
-  pt_final->uv_fac = pt->uv_fac;
-  pt_final->uv_rot = pt->uv_rot;
-  copy_v4_v4(pt_final->vert_color, pt->vert_color);
-
-  if (gps->dvert != NULL) {
-    MDeformVert *dvert = &gps->dvert[i];
+  /* src_dvert is a snapshot of the old array and gps->dvert was zeroed: reading gps->dvert[i] here
+   * would see entries already overwritten (i2 >= i) and free weights still to be read. */
+  if (gps->dvert != NULL && src_dvert != NULL) {
+    const MDeformVert *dvert = &src_dvert[i];
     MDeformVert *dvert_final = &gps->dvert[i2];
     MEM_SAFE_FREE(dvert_final->dw);
 
@@ -185,12 +189,14 @@ static void gpencil_insert_point(bGPdata *gpd,
   if (a_pt) {
     totnewpoints++;
   }
-  if (b_pt) {
+  if (b_pt && b_pt != a_pt) {
     totnewpoints++;
   }
 
   /* duplicate points in a temp area */
   temp_points = MEM_dupallocN(gps->points);
+  /* shallow snapshot of the weights: the dw arrays stay owned by it until freed below */
+  MDeformVert *temp_dvert = (gps->dvert != NULL) ? MEM_dupallocN(gps->dvert) : NULL;
   oldtotpoints = gps->totpoints;
 
   /* look index of base points because memory is changed when resize points array */
@@ -211,6 +217,7 @@ static void gpencil_insert_point(bGPdata *gpd,
   gps->points = MEM_recallocN(gps->points, sizeof(*gps->points) * gps->totpoints);
   if (gps->dvert != NULL) {
     gps->dvert = MEM_recallocN(gps->dvert, sizeof(*gps->dvert) * gps->totpoints);
+    memset(gps->dvert, 0, sizeof(*gps->dvert) * gps->totpoints);
   }
 
   /* copy all points */
@@ -218,13 +225,13 @@ static void gpencil_insert_point(bGPdata *gpd,
   for (int i = 0; i < oldtotpoints; i++) {
     bGPDspoint *pt = &temp_points[i];
     bGPDspoint *pt_final = &gps->points[i2];
-    gpencil_copy_points(gps, pt, pt_final, i, i2);
+    gpencil_copy_points(gps, pt, pt_final, temp_dvert, i, i2);
 
     /* create new point duplicating point and copy location */
     if (ELEM(i, a_idx, b_idx)) {
       i2++;
       pt_final = &gps->points[i2];
-      gpencil_copy_points(gps, pt, pt_final, i, i2);
+      gpencil_copy_points(gps, pt, pt_final, temp_dvert, i, i2);
       copy_v3_v3(&pt_final->x, (i == a_idx) ? co_a : co_b);
 
       /* Un-select. */
@@ -239,6 +246,12 @@ static void gpencil_insert_point(bGPdata *gpd,
   BKE_gpencil_stroke_geometry_update(gpd, gps);
 
   MEM_SAFE_FREE(temp_points);
+  if (temp_dvert != NULL) {
+    for (int i = 0; i < oldtotpoints; i++) {
+      MEM_SAFE_FREE(temp_dvert[i].dw);
+    }
+    MEM_freeN(temp_dvert);
+  }
 }
 
 static float gpencil_calc_factor(const float p2d_a1[2],
@@ -301,6 +314,8 @@ int ED_gpencil_select_stroke_segment(bGPdata *gpd,
   }
 
   if (totstrokes == 0) {
+    MEM_freeN(gps_array);
+    MEM_freeN(oldpoints);
     return 0;
   }
 
@@ -314,6 +329,8 @@ int ED_gpencil_select_stroke_segment(bGPdata *gpd,
     }
   }
   if (cur_idx < 0) {
+    MEM_freeN(gps_array);
+    MEM_freeN(oldpoints);
     return 0;
   }
 

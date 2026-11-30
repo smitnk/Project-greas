@@ -25,6 +25,8 @@
  * it (the Armature modifier skips the deform in edit mode instead). Not ported: threads (the
  * single-threaded pass is the same order), visibility, Spline IK, physics, point caches, other
  * object types, the scene and view layer IDs. */
+#include <cstdlib>
+#include <iterator>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -306,7 +308,7 @@ bPoseChannel *ik_solver_find_root(bPoseChannel *pchan, bKinematicConstraint *dat
     while (rootchan->parent) {
       /* Continue up chain, until we reach target number of items. */
       segcount++;
-      if (segcount == data->rootbone) {
+      if (segcount == data->rootbone || segcount > 255) { /* cap like build_ik_pose: a cyclic parent chain never ends */
         break;
       }
       rootchan = rootchan->parent;
@@ -687,8 +689,9 @@ void build_inter_ik_chains(Depsgraph *g, OperationNode *solver_key, const bPoseC
   const bPoseChannel *deepest_root = nullptr;
   const char *root_name = rootchan->name;
   /* Find shared IK chain root. */
+  int steps = 0;
   for (bPoseChannel *parchan = rootchan->parent; parchan; parchan = parchan->parent) {
-    if (!root_map->has_common_root(root_name, parchan->name)) {
+    if (!root_map->has_common_root(root_name, parchan->name) || ++steps > 255) {
       break;
     }
     deepest_root = parchan;
@@ -1419,8 +1422,9 @@ void pg_deg_evaluate_on_refresh(Depsgraph *g)
   const bool rebuilt = g->need_rebuild;
   ensure_built(g);
   if (rebuilt) {
-    /* a rebuild keeps the evaluated copy: only what is tagged runs, except a missing copy */
-    if (!g->inplace && !g->cow) g->pending_tags.emplace_back(PG_DEG_ID_RIG, ID_RECALC_ALL);
+    /* a rebuild keeps the evaluated copy, but its orig_pchan links may point at pose channels the
+     * rebuild's tags freed: flush the copy-on-write whenever a copy exists, build it if missing. */
+    if (!g->inplace) g->pending_tags.emplace_back(PG_DEG_ID_RIG, g->cow ? (unsigned int)ID_RECALC_COPY_ON_WRITE : (unsigned int)ID_RECALC_ALL);
   }
   for (const auto &t : g->pending_tags) id_tag_apply(g, t.first, t.second);
   g->pending_tags.clear();
@@ -1459,8 +1463,16 @@ static Depsgraph *frame_graph(Depsgraph *g, int frame)
 {
   auto it = g->frames.find(frame);
   if (it != g->frames.end()) return it->second;
-  /* shortcut: at most 32 other frames are kept, all are dropped past that */
-  if (g->frames.size() >= 32) free_frames(g);
+  /* At most 32 other frames are kept. Drop only the one farthest from `frame`: freeing them all
+   * invalidated every pointer earlier calls returned. */
+  if (g->frames.size() >= 32) {
+    auto far_it = g->frames.begin();
+    if (std::abs(g->frames.rbegin()->first - frame) > std::abs(far_it->first - frame)) {
+      far_it = std::prev(g->frames.end());
+    }
+    pg_deg_free(far_it->second);
+    g->frames.erase(far_it);
+  }
   Depsgraph *f = pg_deg_new(false);
   if (g->gp_cow_cb.copy) {
     f->gp_cow_cb = g->gp_cow_cb;

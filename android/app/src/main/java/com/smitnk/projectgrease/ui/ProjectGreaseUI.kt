@@ -120,7 +120,8 @@ fun ProjectGreaseApp(controller:EditorController,blenderViewport:@Composable Box
     val projectStore=remember{ProjectStore(context)}
     var projects by remember{mutableStateOf(projectStore.load())}
     var screen by remember{mutableStateOf(Screen.HOME)}
-    var name by remember{mutableStateOf("Project Grease")}
+    var name by androidx.compose.runtime.saveable.rememberSaveable{mutableStateOf("Project Grease")}
+    var settingsFrom by remember{mutableStateOf(Screen.HOME)}
     var preset by remember{mutableStateOf(presets[1])}
     var templateId by remember{mutableStateOf("2d_animation")}
     var state by remember{mutableStateOf(GreaseUiState())}
@@ -142,6 +143,17 @@ fun ProjectGreaseApp(controller:EditorController,blenderViewport:@Composable Box
             // full disk: the document stays dirty (markSaved not reached) so nothing is silently lost
             android.widget.Toast.makeText(context,"Couldn't save \u2013 storage full?",android.widget.Toast.LENGTH_LONG).show()
         }
+    }
+
+    // App going to the background (or the activity being destroyed): write unsaved work now instead of waiting for the 5 s tick.
+    val lifecycleOwner = context as? androidx.lifecycle.LifecycleOwner
+    DisposableEffect(lifecycleOwner, screen) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP && screen == Screen.EDITOR &&
+                controller.document.dirty && !controller.gestureActive()) runCatching { saveCurrentProject() }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
     }
 
     LaunchedEffect(screen) {
@@ -181,7 +193,8 @@ fun ProjectGreaseApp(controller:EditorController,blenderViewport:@Composable Box
     BackHandler(enabled=screen!=Screen.HOME){
         if (screen == Screen.EDITOR) saveCurrentProject()
         screen=when(screen){
-            Screen.NEW,Screen.SETTINGS,Screen.EDITOR->Screen.HOME
+            Screen.NEW,Screen.EDITOR->Screen.HOME
+            Screen.SETTINGS->settingsFrom
             Screen.HOME->Screen.HOME
         }
     }
@@ -215,7 +228,7 @@ fun ProjectGreaseApp(controller:EditorController,blenderViewport:@Composable Box
                     }
                     screen=Screen.EDITOR
                 }
-            },{screen=Screen.NEW},{screen=Screen.SETTINGS})
+            },{screen=Screen.NEW},{settingsFrom=Screen.HOME;screen=Screen.SETTINGS})
             Screen.NEW->NewProject(name,{name=it},preset,{preset=it},templateId,{templateId=it},controller,{screen=Screen.HOME}){
                 // Never overwrite an existing project: pick "Name (2)", "Name (3)", ... if taken.
                 controller.document.projectName=projectStore.uniqueProjectName(name.ifBlank{"Project Grease"})
@@ -245,12 +258,12 @@ fun ProjectGreaseApp(controller:EditorController,blenderViewport:@Composable Box
                 state=state.copy(projectName=controller.document.projectName)
                 screen=Screen.EDITOR
             }
-            Screen.EDITOR->Editor(controller,state,{state=it},{saveCurrentProject();screen=Screen.HOME},{saveCurrentProject();screen=Screen.SETTINGS},blenderViewport)
+            Screen.EDITOR->Editor(controller,state,{state=it},{saveCurrentProject();screen=Screen.HOME},{saveCurrentProject();settingsFrom=Screen.EDITOR;screen=Screen.SETTINGS},blenderViewport)
             Screen.SETTINGS->Settings(
                 controller,
                 themeMode,
                 {themeMode=it},
-                {screen=Screen.HOME}
+                {screen=settingsFrom}
             )
         }
     }
@@ -339,6 +352,8 @@ fun ProjectGreaseApp(controller:EditorController,blenderViewport:@Composable Box
     onNew:()->Unit,
     onSettings:()->Unit
 ){
+    var searching by remember{mutableStateOf(false)}
+    var query by remember{mutableStateOf("")}
     Scaffold(
         topBar={
             Row(Modifier.fillMaxWidth().height(64.dp),verticalAlignment=Alignment.CenterVertically){
@@ -346,7 +361,7 @@ fun ProjectGreaseApp(controller:EditorController,blenderViewport:@Composable Box
                 Spacer(Modifier.weight(1f))
                 Text("PROJECT GREASE",fontWeight=FontWeight.Bold,letterSpacing=1.sp)
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick={}){Icon(PgIcons.Search,"Search")}
+                IconButton(onClick={searching=!searching;if(!searching)query=""}){Icon(PgIcons.Search,"Search")}
             }
         },
         floatingActionButton={
@@ -359,12 +374,18 @@ fun ProjectGreaseApp(controller:EditorController,blenderViewport:@Composable Box
         ){
             Text("Projects",style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.Bold)
             Spacer(Modifier.height(12.dp))
+            if(searching){
+                OutlinedTextField(query,{query=it},Modifier.fillMaxWidth(),singleLine=true,label={Text("Search projects")})
+                Spacer(Modifier.height(8.dp))
+            }
+            val shown=if(query.isBlank())projects else projects.filter{it.name.contains(query.trim(),ignoreCase=true)}
             if(projects.isEmpty()){
                 Text("No projects yet",color=MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(8.dp))
                 Text("Create a project to start drawing.",color=MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
-                projects.forEach{item->
+                if(shown.isEmpty())Text("No project matches",color=MaterialTheme.colorScheme.onSurfaceVariant)
+                shown.forEach{item->
                     Card(
                         Modifier.fillMaxWidth().padding(vertical=5.dp).clickable{onOpen(item)}
                     ){
@@ -420,7 +441,9 @@ fun ProjectGreaseApp(controller:EditorController,blenderViewport:@Composable Box
     val context=LocalContext.current
     fun redraw(){refresh++}
     // Saved texture images (URIs) of an opened project are decoded once the document is loaded.
-    LaunchedEffect(controller.rendererReady, refresh){ if(controller.rendererReady) loadPendingTextureImages(context,controller) }
+    // only when the set of undecoded textures changes (not on every refresh)
+    val pendingTextures=if(controller.rendererReady) controller.texturesNeedingImages() else emptyList()
+    LaunchedEffect(controller.rendererReady, pendingTextures){ if(controller.rendererReady&&pendingTextures.isNotEmpty()) loadPendingTextureImages(context,controller) }
     DisposableEffect(controller){
         controller.onOverlayChanged={overlayTick++}
         onDispose{controller.onOverlayChanged=null}
@@ -922,9 +945,9 @@ private val annotationColors=listOf(0xFF0099FF.toInt(),0xFFFF3B30.toInt(),0xFF34
                 Text("$fps FPS",style=MaterialTheme.typography.titleLarge)
                 Slider(
                     value=fps.toFloat(),
-                    onValueChange={fps=it.toInt()},
+                    onValueChange={fps=Math.round(it).coerceIn(1,120)},
                     valueRange=1f..120f,
-                    steps=119
+                    steps=118
                 )
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
                     listOf(12,24,30,60).forEach{v->
@@ -965,25 +988,34 @@ private val annotationColors=listOf(0xFF0099FF.toInt(),0xFFFF3B30.toInt(),0xFF34
         // Serialize fully before opening the destination, then truncate ("wt") and write in one go,
         // so a serialization failure never leaves a truncated file behind.
         val bytes=json?.let{runCatching{it.toByteArray(Charsets.UTF_8)}.getOrNull()}
-        val ok=bytes!=null&&runCatching{context.contentResolver.openOutputStream(uri,"wt")?.use{it.write(bytes);it.flush()}!=null}.getOrDefault(false)
-        if(ok){
-            // The written file becomes the current document: continue under its name.
-            val display=runCatching{
+        // SAF write and name lookup run off the main thread; the project state is updated back on it
+        inBackground(Pair(false,null as String?),{
+            val written=bytes!=null&&runCatching{context.contentResolver.openOutputStream(uri,"wt")?.use{it.write(bytes);it.flush()}!=null}.getOrDefault(false)
+            val display=if(written)runCatching{
                 context.contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use{c->if(c.moveToFirst())c.getString(0) else null}
-            }.getOrNull()
-            com.smitnk.projectgrease.editor.SaveAsNaming.projectName(display)?.let{controller.document.projectName=it}
-            onSave()
+            }.getOrNull() else null
+            Pair(written,display)
+        }){(ok,display)->
+            if(ok){
+                // The written file becomes the current document: continue under its name.
+                com.smitnk.projectgrease.editor.SaveAsNaming.projectName(display)?.let{controller.document.projectName=it}
+                onSave()
+            }
+            Toast.makeText(context,if(ok)"Saved as "+controller.document.projectName else "Save as failed",Toast.LENGTH_SHORT).show()
+            if(ok)onDismiss()
         }
-        Toast.makeText(context,if(ok)"Saved as "+controller.document.projectName else "Save as failed",Toast.LENGTH_SHORT).show()
-        if(ok)onDismiss()
     }
     // .blend (Blender 3.6, legacy Grease Pencil + armature) through the project JSON: native/blender_gp/project_grease_blend_io.cc
     val openBlend=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
         if(uri==null)return@rememberLauncherForActivityResult
-        val json=runCatching{context.contentResolver.openInputStream(uri)?.use{it.readBytes()}}.getOrNull()
-            ?.let{runCatching{com.smitnk.projectgrease.nativebridge.GPNative.nativeBlendToProjectJson(it)}.getOrNull()}
-        if(json==null){Toast.makeText(context,"Not a Blender 3.6 file with a Grease Pencil object",Toast.LENGTH_LONG).show();return@rememberLauncherForActivityResult}
-        val display=runCatching{context.contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use{c->if(c.moveToFirst())c.getString(0) else null}}.getOrNull()
+        // read + .blend conversion (a pure bytes-to-JSON native call) off the main thread, then the load back on it
+        inBackground(Pair(null as String?,null as String?),{
+            val json=runCatching{context.contentResolver.openInputStream(uri)?.use{it.readBytes()}}.getOrNull()
+                ?.let{runCatching{com.smitnk.projectgrease.nativebridge.GPNative.nativeBlendToProjectJson(it)}.getOrNull()}
+            val display=if(json==null)null else runCatching{context.contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use{c->if(c.moveToFirst())c.getString(0) else null}}.getOrNull()
+            Pair(json,display)
+        }){(json,display)->
+        if(json==null){Toast.makeText(context,"Not a Blender 3.6 file with a Grease Pencil object",Toast.LENGTH_LONG).show();return@inBackground}
         controller.afterReattach{
             // a new project named after the file, so the current project's drawing is never overwritten
             val stem=display?.substringBeforeLast('.')?.trim()?.ifEmpty{null}?:"Blender file"
@@ -994,16 +1026,21 @@ private val annotationColors=listOf(0xFF0099FF.toInt(),0xFFFF3B30.toInt(),0xFF34
             Toast.makeText(context,if(ok)"Opened "+controller.document.projectName else "Open .blend failed",Toast.LENGTH_SHORT).show()
             if(ok)onDismiss()
         }
+        }
     }
     val saveBlend=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-blender")){uri->
         if(uri==null)return@rememberLauncherForActivityResult
-        val bytes=controller.saveDocumentJson()?.let{runCatching{com.smitnk.projectgrease.nativebridge.GPNative.nativeProjectJsonToBlend(it)}.getOrNull()}
-        val ok=bytes!=null&&runCatching{context.contentResolver.openOutputStream(uri,"wt")?.use{it.write(bytes);it.flush()}!=null}.getOrDefault(false)
-        Toast.makeText(context,if(ok)"Saved as .blend" else "Save as .blend failed",Toast.LENGTH_SHORT).show()
-        if(ok)onDismiss()
+        val projectJson=controller.saveDocumentJson()
+        inBackground(false,{
+            val bytes=projectJson?.let{runCatching{com.smitnk.projectgrease.nativebridge.GPNative.nativeProjectJsonToBlend(it)}.getOrNull()}
+            bytes!=null&&runCatching{context.contentResolver.openOutputStream(uri,"wt")?.use{it.write(bytes);it.flush()}!=null}.getOrDefault(false)
+        }){ok->
+            Toast.makeText(context,if(ok)"Saved as .blend" else "Save as .blend failed",Toast.LENGTH_SHORT).show()
+            if(ok)onDismiss()
+        }
     }
     ModalBottomSheet(onDismissRequest=onDismiss){Text("Project",Modifier.padding(20.dp),style=MaterialTheme.typography.headlineSmall)
-        ListItem(headlineContent={Text("Open project")},modifier=Modifier.clickable{onDismiss()})
+        ListItem(headlineContent={Text("Open project")},modifier=Modifier.clickable{onDismiss();onExit()})
         ListItem(headlineContent={Text("Save")},modifier=Modifier.clickable{onSave();Toast.makeText(context,"Project saved",Toast.LENGTH_SHORT).show();onDismiss()})
         ListItem(headlineContent={Text("Save as")},supportingContent={Text("Write the project to a new file and continue under its name")},modifier=Modifier.clickable{saveAs.launch(controller.document.projectName.ifBlank{"Project Grease"}+".gpjson")})
         ListItem(headlineContent={Text("Open .blend")},supportingContent={Text("A Blender 3.6 file: its Grease Pencil object and rig become a new project")},modifier=Modifier.clickable{openBlend.launch(arrayOf("*/*"))}.testTag("projectOpenBlend"))
@@ -1248,7 +1285,7 @@ private val annotationColors=listOf(0xFF0099FF.toInt(),0xFFFF3B30.toInt(),0xFF34
             dismissButton={TextButton(onClick={deleteConfirm=false}){Text("Cancel")}}
         )
     }
-    var opacity by remember{mutableFloatStateOf(controller.materials.opacity)}
+    var opacity by remember(controller.materials.activeMaterial){mutableFloatStateOf(controller.materials.opacity)}
     val palette=listOf(
         Color.Black,Color.White,Color(0xFFE53935),Color(0xFFFF9800),
         Color(0xFFFFEB3B),Color(0xFF4CAF50),Color(0xFF00BCD4),
@@ -1552,6 +1589,7 @@ private val annotationColors=listOf(0xFF0099FF.toInt(),0xFFFF3B30.toInt(),0xFF34
             Button(onClick={controller.animation.togglePlayback()},modifier=Modifier.fillMaxWidth().padding(horizontal=16.dp)){Text(if(controller.animation.playing)"Pause" else "Play")}
             Text("In-between easing",Modifier.padding(horizontal=16.dp,vertical=4.dp),fontWeight=FontWeight.Bold)
             var easingTick by remember{mutableStateOf(0)}
+            @Suppress("UNUSED_VARIABLE") val easingObserved=easingTick // read here so a chip tap recomposes the chips (the controller's easing fields are plain vars)
             FlowRow(Modifier.fillMaxWidth().padding(horizontal=12.dp)){
                 listOf("Linear","Quad","Cubic","Quart","Quint","Sine","Expo","Circ","Back","Bounce","Elastic").forEachIndexed{type,label->
                     FilterChip(
@@ -2022,8 +2060,9 @@ private enum class StudioPopup { NONE, OPTIONS, COLOR, MODE, BRUSH }
             val saveLog=androidx.activity.compose.rememberLauncherForActivityResult(
                 androidx.activity.result.contract.ActivityResultContracts.CreateDocument("text/plain")){uri->
                 if(uri!=null){
-                    val ok=runCatching{context.contentResolver.openOutputStream(uri)?.use{it.write(("Renderer: "+controller.rendererInfo()+"\n\n"+com.smitnk.projectgrease.CrashLog.readLog()).toByteArray())}!=null}.getOrDefault(false)
-                    toast(context,if(ok)"Activity log saved" else "Couldn't save the activity log")
+                    val header="Renderer: "+controller.rendererInfo()+"\n\n"
+                    inBackground(false,{runCatching{context.contentResolver.openOutputStream(uri)?.use{it.write((header+com.smitnk.projectgrease.CrashLog.readLog()).toByteArray())}!=null}.getOrDefault(false)}){ok->
+                        toast(context,if(ok)"Activity log saved" else "Couldn't save the activity log")}
                 }
             }
             item(PgIcons.BugReport,"Activity log","Every option you use and what it did, to share","activity"){

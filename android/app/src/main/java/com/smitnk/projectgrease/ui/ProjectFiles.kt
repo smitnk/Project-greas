@@ -43,8 +43,9 @@ class ProjectFiles(val dir: File) {
         val f = fileFor(name)
         val old = legacyFileFor(name)
         var removed = false
+        // both, independently: a migrated project can leave its old file beside the new one
         if (f.isFile) removed = f.delete()
-        else if (old != f && old.isFile) removed = old.delete()
+        if (old != f && old.isFile && old.delete()) removed = true
         return removed
     }
 
@@ -101,7 +102,7 @@ class ProjectFiles(val dir: File) {
          * different names never share a file.
          */
         fun safeName(name: String): String {
-            if (name.isNotEmpty() && name.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '_' || it == '-' }) return name
+            if (name.isNotEmpty() && name.length <= 100 && name.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '_' || it == '-' }) return name
             val digest = java.security.MessageDigest.getInstance("SHA-256").digest(name.toByteArray(Charsets.UTF_8))
             val hash = digest.take(6).joinToString("") { "%02x".format(it) }
             return legacySafeName(name).take(40) + "~" + hash

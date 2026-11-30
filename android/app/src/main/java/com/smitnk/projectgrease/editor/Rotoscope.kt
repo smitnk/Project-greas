@@ -72,7 +72,7 @@ class Rotoscope {
     }
     /** Canvas pixels per image pixel along x and y. */
     fun pixelScale(cw: Int, ch: Int): Pair<Float, Float> {
-        val (hw, hh) = halfSize(cw, ch); return if (pixW > 0) 2 * hw / pixW to 2 * hh / pixH else 0f to 0f
+        val (hw, hh) = halfSize(cw, ch); return if (pixW > 0 && pixH > 0) 2 * hw / pixW to 2 * hh / pixH else 0f to 0f
     }
     /** Corners (top-left, top-right, bottom-right, bottom-left) on the canvas. */
     fun corners(cw: Int, ch: Int): List<Pair<Float, Float>> {
@@ -92,6 +92,7 @@ class Rotoscope {
         val k = fit(cw, ch)
         val (u, v) = canvasToLocal(x, y, cw, ch)
         val baseW = pixW * k * scale * 0.5f; val baseH = pixH * k * scale * 0.5f
+        if (!(baseW > 0f) || !(baseH > 0f) || !k.isFinite()) return // a zero / NaN base would make the stretch NaN
         fun sx(hw: Float) { stretchX = (kotlin.math.abs(hw) / baseW).coerceIn(0.02f, 50f) }
         fun sy(hh: Float) { stretchY = (kotlin.math.abs(hh) / baseH).coerceIn(0.02f, 50f) }
         when (h) {
@@ -156,10 +157,12 @@ class Rotoscope {
         return if (n in 1..frames) n else 0
     }
 
+    /** org.json throws on NaN / Infinity: a bad value is saved as [fallback] rather than losing the whole save. */
+    private fun fin(v: Float, fallback: Float = 0f): Double = (if (v.isFinite()) v else fallback).toDouble()
     fun toJson(): JSONObject = JSONObject().put("kind", kind.name).put("uris", JSONArray(uris)).put("frames", frames)
-        .put("visible", visible).put("layer", layer).put("opacity", opacity.toDouble()).put("start", start).put("offset", offset).put("cyclic", cyclic)
-        .put("dx", dx.toDouble()).put("dy", dy.toDouble()).put("scale", scale.toDouble()).put("rotation", rotation.toDouble())
-        .put("stretchX", stretchX.toDouble()).put("stretchY", stretchY.toDouble()).put("duration", duration)
+        .put("visible", visible).put("layer", layer).put("opacity", fin(opacity)).put("start", start).put("offset", offset).put("cyclic", cyclic)
+        .put("dx", fin(dx)).put("dy", fin(dy)).put("scale", fin(scale, 1f)).put("rotation", fin(rotation))
+        .put("stretchX", fin(stretchX, 1f)).put("stretchY", fin(stretchY, 1f)).put("duration", duration)
         .put("onFrames", JSONArray(onFrames.toList())).put("inExport", inExport)
 
     fun fromJson(o: JSONObject?) {

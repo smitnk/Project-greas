@@ -485,6 +485,7 @@ jobs:
           mkdir -p build/qa build/l8apk
           unzip -lv android/app/build/outputs/apk/debug/app-debug.apk | awk 'NR>3 && $8 {print $8, $1, $3}' | sort > build/qa/apk-entries-debug.txt
           run=$(gh run list -R "$GITHUB_REPOSITORY" -b feature/l8-implementation -s success -L 1 --json databaseId -q '.[0].databaseId')
+          if [ -z "$run" ] || [ "$run" = "null" ]; then echo "no successful feature/l8-implementation run to diff against"; exit 0; fi
           gh run download "$run" -R "$GITHUB_REPOSITORY" -n project-grease-debug-apk -D build/l8apk
           unzip -lv build/l8apk/app-debug.apk | awk 'NR>3 && $8 {print $8, $1, $3}' | sort > build/qa/apk-entries-l8-debug.txt
           echo "l8 $(stat -c %s build/l8apk/app-debug.apk) now $(stat -c %s android/app/build/outputs/apk/debug/app-debug.apk) bytes" | tee build/qa/apk-size-diff.txt
@@ -500,6 +501,20 @@ jobs:
           path: android/app/build/intermediates/merged_native_libs/**/*.so
           if-no-files-found: error
           retention-days: 30
+
+      # Parity gate: runs before the APK is published so a failing check blocks the release.
+      - name: Blender 3.6.23 binary vs PG draw input (real Blender run of bpy.ops.gpencil.draw with the default brushes, stroke points / pressure / strength compared)
+        run: |
+          set -euo pipefail
+          mkdir -p build/qa
+          bash tools/run_native_draw_blender_parity_tests.sh
+          # gpencil_paint_strokeend() needs a GL context: run with a window under Xvfb, not -b
+          sudo apt-get update -qq && sudo apt-get install -y xvfb libegl1 libgl1 libgl1-mesa-dri libglu1-mesa libxi6 libxkbcommon0 libxrender1 libxxf86vm1 libxfixes3 libsm6
+          timeout 600 xvfb-run -a build/blender-3.6.23/blender --factory-startup \
+            --python tools/draw_input_golden/blender_draw_reference.py -- build/qa/blender_draw_run.txt
+          DRAW_BLENDER_RUN=build/qa/blender_draw_run.txt DRAW_BLENDER_REPORT=build/qa/blender_draw_compare.txt \
+            bash tools/run_native_draw_blender_parity_tests.sh | tee build/qa/blender_draw_compare_full.txt
+          grep BLENDER-RUN build/qa/blender_draw_compare.txt
 
       # Anyone can download the newest build from the repository's Releases ("Latest build").
       - name: Publish APK to the Latest build release
@@ -568,16 +583,3 @@ jobs:
           tar czf qa-results.tgz -C android device-shots 2>/dev/null || exit 0
           gh release view qa-results >/dev/null 2>&1 || gh release create qa-results --title "Emulator QA results" --notes "Latest emulator test run" --prerelease --target "$GITHUB_SHA"
           gh release upload qa-results qa-results.tgz --clobber
-      - name: Blender 3.6.23 binary vs PG draw input (real Blender run of bpy.ops.gpencil.draw with the default brushes, stroke points / pressure / strength compared)
-        run: |
-          set -euo pipefail
-          mkdir -p build/qa
-          bash tools/run_native_draw_blender_parity_tests.sh
-          # gpencil_paint_strokeend() needs a GL context: run with a window under Xvfb, not -b
-          sudo apt-get update -qq && sudo apt-get install -y xvfb libegl1 libgl1 libgl1-mesa-dri libglu1-mesa libxi6 libxkbcommon0 libxrender1 libxxf86vm1 libxfixes3 libsm6
-          timeout 600 xvfb-run -a build/blender-3.6.23/blender --factory-startup \
-            --python tools/draw_input_golden/blender_draw_reference.py -- build/qa/blender_draw_run.txt
-          DRAW_BLENDER_RUN=build/qa/blender_draw_run.txt DRAW_BLENDER_REPORT=build/qa/blender_draw_compare.txt \
-            bash tools/run_native_draw_blender_parity_tests.sh | tee build/qa/blender_draw_compare_full.txt
-          grep BLENDER-RUN build/qa/blender_draw_compare.txt
-

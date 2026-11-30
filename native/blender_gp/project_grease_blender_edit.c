@@ -744,9 +744,12 @@ int pg_gp_modstroke_length(bGPdata *gpd, bGPDstroke *gps, const PGLengthParams *
   changed |= pge_length_modify_stroke(gps, len * first_fac, p->overshoot_fac, (short)first_mode,
                                       p->use_curvature != 0, first_extra_point_count,
                                       p->segment_influence, p->max_angle, p->invert_curvature != 0);
-  const float second_overshoot_fac = p->overshoot_fac * (totpoints - 2) /
-                                     ((float)gps->totpoints - 2) *
-                                     (1.0f - 0.1f / (totpoints - 1.0f));
+  /* the scale divides by (points - 2) and (points - 1): 0/NaN/inf for 1-2 point strokes */
+  const float second_overshoot_fac = (totpoints > 2 && gps->totpoints > 2) ?
+                                         p->overshoot_fac * (totpoints - 2) /
+                                             ((float)gps->totpoints - 2) *
+                                             (1.0f - 0.1f / (totpoints - 1.0f)) :
+                                         p->overshoot_fac;
   changed |= pge_length_modify_stroke(gps, len * second_fac, second_overshoot_fac,
                                       (short)second_mode, p->use_curvature != 0,
                                       second_extra_point_count, p->segment_influence,

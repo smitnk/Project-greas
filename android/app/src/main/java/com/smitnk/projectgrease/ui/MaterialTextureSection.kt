@@ -39,17 +39,27 @@ internal fun decodeTextureImage(context: Context, uri: Uri, maxSide: Int = 1024)
     val decoded = context.contentResolver.openInputStream(uri)?.use {
         BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
     } ?: return null
-    val scale = minOf(1f, maxSide.toFloat() / maxOf(decoded.width, decoded.height))
-    val bmp = if (scale < 1f) Bitmap.createScaledBitmap(decoded, maxOf(1, (decoded.width * scale).toInt()), maxOf(1, (decoded.height * scale).toInt()), true) else decoded
-    val px = IntArray(bmp.width * bmp.height)
-    bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-    Triple(px, bmp.width, bmp.height).also { if (bmp !== decoded) bmp.recycle(); decoded.recycle() }
+    var bmp: Bitmap? = null
+    try {
+        if (decoded.width <= 0 || decoded.height <= 0) return null
+        val scale = minOf(1f, maxSide.toFloat() / maxOf(decoded.width, decoded.height))
+        val b = if (scale < 1f) Bitmap.createScaledBitmap(decoded, maxOf(1, (decoded.width * scale).toInt()), maxOf(1, (decoded.height * scale).toInt()), true) else decoded
+        bmp = b
+        val px = IntArray(b.width * b.height)
+        b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+        Triple(px, b.width, b.height)
+    } finally {
+        // recycled on every path, a throwing getPixels / createScaledBitmap included
+        if (bmp != null && bmp !== decoded) bmp.recycle()
+        decoded.recycle()
+    }
 }.getOrNull()
 
 /** After a project is opened: decode the saved texture images (URIs) and hand them to the editor. */
-internal fun loadPendingTextureImages(context: Context, controller: EditorController) {
+internal suspend fun loadPendingTextureImages(context: Context, controller: EditorController) {
     for ((slot, fill, uri) in controller.texturesNeedingImages()) {
-        val img = decodeTextureImage(context, Uri.parse(uri))
+        // SAF read and decode off the main thread; the engine call below runs on the caller's (main) thread
+        val img = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { decodeTextureImage(context, Uri.parse(uri)) }
         if (img == null) { controller.markTextureFailed(slot, fill, uri); continue }
         controller.setMaterialTexture(slot, fill, controller.materialTexture(slot, fill), img.first, img.second, img.third)
     }
@@ -73,8 +83,8 @@ fun MaterialTextureSection(controller: EditorController, context: Context, redra
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-        val img = decodeTextureImage(context, uri) ?: return@rememberLauncherForActivityResult
-        set(tex.copy(uri = uri.toString(), enabled = true), img)
+        val picked = tex.copy(uri = uri.toString(), enabled = true)
+        inBackground(null, { decodeTextureImage(context, uri) }) { img -> if (img != null) set(picked, img) }
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
         Text("Texture", fontWeight = FontWeight.Bold)

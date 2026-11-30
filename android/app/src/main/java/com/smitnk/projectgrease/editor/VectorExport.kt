@@ -242,7 +242,27 @@ object VectorExport {
     private fun hex(c: FloatArray): String =
         String.format(Locale.ROOT, "#%02x%02x%02x", (clamp01(c[0]) * 255f + 0.5f).toInt(), (clamp01(c[1]) * 255f + 0.5f).toInt(), (clamp01(c[2]) * 255f + 0.5f).toInt())
 
-    private fun xml(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    /** Escapes [s] for XML 1.0 text / attributes; characters XML 1.0 forbids (control codes, lone surrogates) are dropped. */
+    private fun xml(s: String): String = stripInvalidXml(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+    private fun stripInvalidXml(s: String): String {
+        var clean = true
+        for (ch in s) if (ch.code < 0x20 && ch != '\t' && ch != '\n' && ch != '\r' || ch.code == 0xFFFE || ch.code == 0xFFFF || Character.isSurrogate(ch)) { clean = false; break }
+        if (clean) return s
+        val sb = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            when {
+                Character.isHighSurrogate(c) && i + 1 < s.length && Character.isLowSurrogate(s[i + 1]) -> { sb.append(c).append(s[i + 1]); i++ }
+                Character.isSurrogate(c) || c.code == 0xFFFE || c.code == 0xFFFF -> {}
+                c.code < 0x20 && c != '\t' && c != '\n' && c != '\r' -> {}
+                else -> sb.append(c)
+            }
+            i++
+        }
+        return sb.toString()
+    }
 
     /** One SVG document for one frame: a `<g>` per visible layer, canvas size as the viewBox. */
     fun toSvg(page: VectorPage): String {

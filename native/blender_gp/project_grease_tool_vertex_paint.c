@@ -413,7 +413,6 @@ static bool brush_tint_apply(tGP_BrushVertexpaintData *gso,
   float inf = (brush_influence_calc(gso, radius, co) * brush->gpencil_settings->draw_strength) /
               100.0f;
   float inf_fill = (gso->pressure * brush->gpencil_settings->draw_strength) / 1000.0f;
-
   CLAMP(inf, 0.0f, 1.0f);
   CLAMP(inf_fill, 0.0f, 1.0f);
 
@@ -533,6 +532,8 @@ static bool brush_blur_apply(tGP_BrushVertexpaintData *gso,
   float inf = (brush_influence_calc(gso, radius, co) * brush->gpencil_settings->draw_strength) /
               100.0f;
   float inf_fill = (gso->pressure * brush->gpencil_settings->draw_strength) / 1000.0f;
+  CLAMP(inf, 0.0f, 1.0f); /* a stray pressure / strength must not extrapolate the colour blend */
+  CLAMP(inf_fill, 0.0f, 1.0f);
 
   bGPDspoint *pt = &gps->points[pt_index];
 
@@ -568,6 +569,8 @@ static bool brush_average_apply(tGP_BrushVertexpaintData *gso,
   float inf = (brush_influence_calc(gso, radius, co) * brush->gpencil_settings->draw_strength) /
               100.0f;
   float inf_fill = (gso->pressure * brush->gpencil_settings->draw_strength) / 1000.0f;
+  CLAMP(inf, 0.0f, 1.0f); /* a stray pressure / strength must not extrapolate the colour blend */
+  CLAMP(inf_fill, 0.0f, 1.0f);
 
   bGPDspoint *pt = &gps->points[pt_index];
 
@@ -1042,6 +1045,7 @@ PGVertexPaintSession *pg_vpaint_session_begin(bGPdata *gpd, const PGToolBrushPar
   gso->is_painting = false;
   gso->first = true;
   gso->grid_size = (int)(((gso->brush->size * 2.0f) / GP_GRID_PIXEL_SIZE) + 1.0);
+  CLAMP_MAX(gso->grid_size, 1024); /* grid_len = size^2 must not overflow int / allocate gigabytes */
   gso->grid_len = gso->grid_size * gso->grid_size;
   gso->grid = MEM_callocN(sizeof(tGP_Grid) * gso->grid_len, "tGP_Grid");
   gso->grid_ready = false;
@@ -1074,6 +1078,7 @@ int pg_vpaint_session_sample(PGVertexPaintSession *s, float x, float y, float pr
   int mouse[2];
   gso->mval[0] = mouse[0] = (int)(x * scale);
   gso->mval[1] = mouse[1] = (int)(y * scale);
+  if (!isfinite(pressure)) pressure = 1.0f; /* NaN passes both the >= test and clamp_f */
   gso->pressure = (pressure >= 0.99f) ? 1.0f : clamp_f(pressure, 0.0f, 1.0f);
   const int radius = ((brush->flag & GP_BRUSH_USE_PRESSURE) ? gso->brush->size * gso->pressure :
                                                               gso->brush->size);

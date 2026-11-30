@@ -359,8 +359,9 @@ class AnimationController(private val native: NativeEditorBridge, private val re
             }
             if (native.selectFrameOrHold(next)) {
                 val wrapped = next < currentFrame
-                if (next != currentFrame) onFrameChanged?.invoke()
-                currentFrame = next
+                val moved = next != currentFrame
+                currentFrame = next // before the callback: it must see the frame it is leaving for
+                if (moved) onFrameChanged?.invoke()
                 if (wrapped) onPlayback?.invoke(true, next)
                 frameCount = native.frameCount().coerceAtLeast(1)
                 renderFrame()
@@ -387,8 +388,8 @@ class AnimationController(private val native: NativeEditorBridge, private val re
         if (native.handle == 0L) return false
         if (!native.selectFrameOrHold(target)) return false
         val moved = target != currentFrame
+        currentFrame = target // before the callback: it must see the frame it is leaving for
         if (moved) onFrameChanged?.invoke()
-        currentFrame = target
         frameCount = native.frameCount().coerceAtLeast(1)
         timelineEnd = endFrame(); keyframes = native.frameNumbers(); refreshKeyInfo()
         if (moved && playing) onPlayback?.invoke(true, target) // a scrub while playing: the sound jumps with the playhead
@@ -398,15 +399,17 @@ class AnimationController(private val native: NativeEditorBridge, private val re
         val target = frameNumber.coerceAtLeast(1)
         if (native.handle == 0L) return false
         if (native.selectFrame(target)) {
-            if (target != currentFrame) onFrameChanged?.invoke()
+            val moved = target != currentFrame
             currentFrame = target
+            if (moved) onFrameChanged?.invoke()
             frameCount = native.frameCount().coerceAtLeast(1)
             timelineEnd = endFrame(); keyframes = native.frameNumbers(); refreshKeyInfo()
             return true
         }
         if (!native.createFrame(target)) return false
-        if (target != currentFrame) onFrameChanged?.invoke()
+        val moved = target != currentFrame
         currentFrame = target
+        if (moved) onFrameChanged?.invoke()
         frameCount = native.frameCount().coerceAtLeast(1)
         timelineEnd = endFrame(); keyframes = native.frameNumbers(); refreshKeyInfo()
         return true
@@ -414,7 +417,10 @@ class AnimationController(private val native: NativeEditorBridge, private val re
     fun duplicateFrame(sourceFrame:Int,targetFrame:Int):Boolean {
         if (native.handle == 0L || targetFrame < 1) return false
         if (!native.duplicateFrame(sourceFrame,targetFrame)) return false
-        currentFrame=targetFrame; frameCount=native.frameCount().coerceAtLeast(1); timelineEnd = endFrame(); keyframes = native.frameNumbers(); refreshKeyInfo(); return true
+        val moved = targetFrame != currentFrame
+        currentFrame=targetFrame; frameCount=native.frameCount().coerceAtLeast(1); timelineEnd = endFrame(); keyframes = native.frameNumbers(); refreshKeyInfo()
+        if (moved) onFrameChanged?.invoke()
+        return true
     }
     fun frameNumbers(): IntArray = native.frameNumbers().also { keyframes = it; refreshKeyInfo() }
     /** Re-reads frame count/end and re-selects the current frame (or its hold) after native frame edits. */
@@ -469,15 +475,19 @@ class AnimationController(private val native: NativeEditorBridge, private val re
     }
     fun interpolateSequence(frame:Int = currentFrame):Int {
         val made = runInterpolation(interpolationFrame(frame), single = false)
+        val moved = frame.coerceAtLeast(1) != currentFrame
         currentFrame = frame.coerceAtLeast(1)
         native.selectFrameOrHold(currentFrame)
+        if (moved) onFrameChanged?.invoke()
         return made
     }
     fun interpolateAt(frame:Int):Boolean {
         if (frame in native.frameNumbers()) return false
         if (runInterpolation(frame, single = true) <= 0) return false
+        val moved = frame != currentFrame
         currentFrame = frame
         native.selectFrameOrHold(currentFrame)
+        if (moved) onFrameChanged?.invoke()
         return true
     }
     fun deleteFrame(frameNumber:Int):Boolean {
@@ -492,6 +502,7 @@ class AnimationController(private val native: NativeEditorBridge, private val re
         currentFrame = target
         frameCount = native.frameCount().coerceAtLeast(1)
         timelineEnd = endFrame(); keyframes = native.frameNumbers(); refreshKeyInfo()
+        onFrameChanged?.invoke() // always: the deleted frame's strokes are gone even when the playhead stays
         return true
     }
 
@@ -841,6 +852,10 @@ enum class GreaseTool(val mode: GreaseMode? = null) {
 class ToolController {
     var activeTool=GreaseTool.DRAW; private set
     fun select(tool:GreaseTool):Boolean {
+        if(!isAvailable(tool))return false
+        activeTool=tool; return true
+    }
+    fun isAvailable(tool:GreaseTool):Boolean {
         val feature=when(tool){
             GreaseTool.DRAW->FeatureId.FREEHAND; GreaseTool.ERASE->FeatureId.ERASER
             GreaseTool.SELECT->FeatureId.SELECT; GreaseTool.LASSO->FeatureId.LASSO
@@ -851,8 +866,7 @@ class ToolController {
             GreaseTool.SCULPT->FeatureId.SCULPT
             GreaseTool.BOX_SELECT->FeatureId.SELECT_BOX; GreaseTool.CIRCLE_SELECT->FeatureId.SELECT_CIRCLE
         }
-        if(FeatureRegistry.capability(feature).state==FeatureState.NOT_IMPLEMENTED)return false
-        activeTool=tool; return true
+        return FeatureRegistry.capability(feature).state!=FeatureState.NOT_IMPLEMENTED
     }
 }
 
@@ -917,12 +931,13 @@ class EditorController {
         surfaceReady = handle != 0L
         val gpHandle = if (handle != 0L) GPNative.nativeGetGpHandle(handle) else 0L
         native.attach(gpHandle)
-        native.historyReset()
         setMaterialColor(materials.colorArgb)
         animation.initialize()
         selectedLayer = 0
         reapplyOnion() // a new native document starts with the defaults, not with what the UI shows
         reuploadTextures()
+        // history.reset(), not native.historyReset(): the Kotlin extras per step must restart with the native stack
+        history.reset()
         // Document setup requested before the surface existed (New Project / open from Home): the
         // native document only exists once the EGL renderer is attached, so it runs now.
         if (rendererReady) {
@@ -1028,17 +1043,26 @@ class EditorController {
         }
         return ok
     }
-    fun selectTool(tool:GreaseTool):Boolean {
-        com.smitnk.projectgrease.CrashLog.event("TOOL $tool (was ${tools.activeTool}, mode $mode)")
-        if (tool != GreaseTool.LASSO) photoLasso = null // a waiting photo loop goes with the lasso
-        if (bezierEditing) endBezierEdit() // the curve overlay would otherwise keep eating touches
-        // Leaving the polyline tool confirms the polyline, like Blender's confirm keys.
-        if (tool != tools.activeTool && polyline.isActive) finishPolyline()
-        // Likewise for the curve once its handles are shown; a curve still being dragged is dropped.
-        if (tool != tools.activeTool && curve.isActive) {
+    /**
+     * Ends what the active tool has open before another tool or mode takes over: a polyline is confirmed
+     * (Blender's confirm keys), a curve once its handles are shown, a shape being edited; a curve still being
+     * dragged, an open transform and a running brush session are dropped.
+     */
+    private fun endToolGestures() {
+        if (polyline.isActive) finishPolyline()
+        if (curve.isActive) {
             if (curve.phase == CurveSession.Phase.EDIT) confirmCurve() else cancelCurve()
         }
-        if (tool != tools.activeTool && shapeEdit.isActive) confirmShape()
+        if (shapeEdit.isActive) confirmShape()
+        if (transformOpen) endTransform(cancel = true)
+        if (rendererHandle != 0L && sessionTool >= 0) cancelStroke()
+    }
+    fun selectTool(tool:GreaseTool):Boolean {
+        com.smitnk.projectgrease.CrashLog.event("TOOL $tool (was ${tools.activeTool}, mode $mode)")
+        if (!tools.isAvailable(tool)) return false // checked first: a refused tool must not have torn down the open ones
+        if (tool != GreaseTool.LASSO) photoLasso = null // a waiting photo loop goes with the lasso
+        if (bezierEditing) endBezierEdit() // the curve overlay would otherwise keep eating touches
+        if (tool != tools.activeTool) endToolGestures()
         if (warpActive) endWarp(true)
         if (gizmo != null) editModifierHandles(null) // the handle overlay would keep eating every touch
         // Sculpt is one thing: the Sculpt tool is Sculpt mode (mode follows the tool), and any other tool leaves it.
@@ -1206,6 +1230,7 @@ class EditorController {
             GreaseMode.WEIGHT_PAINT -> FeatureRegistry.capability(FeatureId.WEIGHT_PAINT).state != FeatureState.NOT_IMPLEMENTED
         }
         if (!supported) return false
+        if (value != mode) endToolGestures()
         if (value != GreaseMode.EDIT && bezierEditing) endBezierEdit()
         // the Photo lasso option is a Draw-mode control: left on, it would turn every Edit-mode lasso into a photo loop
         if (value != GreaseMode.DRAW) { lassoPhotos = false; photoLasso = null }
@@ -1252,7 +1277,7 @@ class EditorController {
     }
     fun removeReference() {
         if (references.size <= 1) rotoscope.clear() else { references.removeAt(activeReference); activeReference = activeReference }
-        rotoscopeChanged()
+        rotoscopeChanged(); history.markEdit() // references are in the undo snapshot
     }
     /** Decodes reference frames; set by the UI (needs a Context). */
     var rotoscopeLoader: com.smitnk.projectgrease.ui.RotoscopeLoader? = null
@@ -1331,7 +1356,7 @@ class EditorController {
         val r = c.copy().also { it.onFrames.clear(); it.onFrames.add(animation.currentFrame) }
         if (references.size == 1 && references[0].isEmpty) references[0] = r else references.add(r)
         activeReference = references.indexOf(r)
-        rotoscopeChanged(); return true
+        rotoscopeChanged(); history.markEdit(); return true
     }
     /** References as saved (for undo snapshots). */
     private fun referencesJson():String = org.json.JSONArray(references.map { it.toJson() }).toString()
@@ -1569,7 +1594,7 @@ class EditorController {
 
     /** Shows the edited photo only on the current frame (on = true), or on every frame. */
     fun showReferenceOnlyHere(on:Boolean) {
-        rotoscope.onFrames.clear(); if (on) rotoscope.onFrames.add(animation.currentFrame); rotoscopeChanged()
+        rotoscope.onFrames.clear(); if (on) rotoscope.onFrames.add(animation.currentFrame); rotoscopeChanged(); history.markEdit()
     }
     /** Uploads each reference image of the current frame when it changed, in layer order. */
     /** [blocking]: decode video frames now (export) instead of in the background. */
@@ -1794,7 +1819,12 @@ class EditorController {
                 GreaseTool.POLYLINE, GreaseTool.CURVE) && !activeLayerEditable()) return false
         return when (tools.activeTool) {
             GreaseTool.BOX_SELECT -> { areaStart = null; boxSelectRect = null; true }
-            GreaseTool.CIRCLE_SELECT -> { areaFirstDab = true; true }
+            GreaseTool.CIRCLE_SELECT -> {
+                areaFirstDab = true
+                // every dab selects: the whole drag is one undo step, not one per touch sample
+                if (!circleBatchOpen || !history.isBatching) { history.beginBatch("Circle Select"); circleBatchOpen = true }
+                true
+            }
             // Draw runs in the native tool session (toolSamples), not through beginStroke.
             GreaseTool.LASSO -> { pendingLassoPoints.clear(); true }
             GreaseTool.POLYLINE -> {
@@ -2002,7 +2032,7 @@ class EditorController {
             if (r != null) selectBox(minOf(r[0], r[2]), minOf(r[1], r[3]), maxOf(r[0], r[2]), maxOf(r[1], r[3])) else render()
             return
         }
-        if (tools.activeTool == GreaseTool.CIRCLE_SELECT) { render(); return }
+        if (tools.activeTool == GreaseTool.CIRCLE_SELECT) { endCircleBatch(); render(); return }
         if (tools.activeTool == GreaseTool.LASSO) {
             val noose = pendingLassoPoints.toList()
             pendingLassoPoints.clear()
@@ -2100,7 +2130,8 @@ class EditorController {
     var isGestureOpenInView: (() -> Boolean)? = null
     /** True while a tool session, history batch, warp, gizmo drag or finger gesture is open (autosave waits for idle). */
     fun gestureActive(): Boolean =
-        sessionTool >= 0 || history.isBatching || warpActive || gizmoDrag >= 0 || (isGestureOpenInView?.invoke() ?: false)
+        sessionTool >= 0 || history.isBatching || warpActive || gizmoDrag >= 0 || transformOpen || fillRunning ||
+            eraseGestureChanged || pendingShapeTool != null || pendingLassoPoints.isNotEmpty() || (isGestureOpenInView?.invoke() ?: false)
     /**
      * One place that ends every open gesture before the document is replaced, saved, exported, undone
      * or its surface goes: native tool session (recorded for undo when it changed the document),
@@ -2133,6 +2164,7 @@ class EditorController {
         pendingShapePoints.clear(); pendingShapeTool = null; pendingLassoPoints.clear()
     }
     fun cancelStroke(){
+        endCircleBatch()
         if (rendererHandle != 0L && sessionTool >= 0) {
             toolSamples(sessionTool, FloatArray(0), 0, ToolSession.PHASE_CANCEL)
         }
@@ -2549,15 +2581,21 @@ class EditorController {
             render()
         }
         // Project settings, material textures and annotations have their own keys (older files have none).
-        runCatching {
-            obj.put("settings", org.json.JSONObject(projectSettings.toJson()))
-            if (materialTextures.isNotEmpty()) obj.put("textures", texturesJson())
+        // one section failing (a NaN in a photo's geometry) must not drop the sections after it
+        fun section(name:String, block:()->Unit) = runCatching(block).onFailure {
+            com.smitnk.projectgrease.CrashLog.event("save: section $name skipped: ${it.javaClass.simpleName}: ${it.message}")
+        }
+        section("settings") { obj.put("settings", org.json.JSONObject(projectSettings.toJson())) }
+        section("textures") { if (materialTextures.isNotEmpty()) obj.put("textures", texturesJson()) }
+        section("references") {
             references.firstOrNull { !it.isEmpty }?.let { obj.put("rotoscope", it.toJson()) } // older readers
             references.filter { !it.isEmpty }.takeIf { it.isNotEmpty() }?.let { l -> obj.put("references", org.json.JSONArray(l.map { it.toJson() })) }
+        }
+        section("audio") {
             if (audioStrips.isNotEmpty()) obj.put("audio", AudioStrip.listToJson(audioStrips))
             if (lockedAudioTracks.isNotEmpty()) obj.put("audioLocked", org.json.JSONArray(lockedAudioTracks.toList()))
-            AnnotationData.toJson(annotationDump(), annotationStyle())?.let { obj.put("annotations", it) }
         }
+        section("annotations") { AnnotationData.toJson(annotationDump(), annotationStyle())?.let { obj.put("annotations", it) } }
         return obj
     }
 
@@ -2573,7 +2611,11 @@ class EditorController {
         animation.setFps((parsed.fps ?: animation.fps).coerceIn(1,120))
         animation.setSceneEnd(parsed.frameEnd)
         animation.restoreTimeline(parsed.timeline)
-        if (!ProjectDocumentCodec.restore(parsed, NativeDocumentAdapter(native), brushes.size)) return false
+        if (!ProjectDocumentCodec.restore(parsed, NativeDocumentAdapter(native), brushes.size)) {
+            // the native document was already reset above: the old history and dirty state no longer describe it
+            history.reset(); document.markDirty(); render()
+            return false
+        }
         val rawJson = runCatching { org.json.JSONObject(raw) }.getOrNull()
         // "settings": older files use defaults with the file's canvas size, fps and end frame
         projectSettings = rawJson?.optJSONObject("settings")?.let { ProjectSettings.fromJson(it.toString()) }
@@ -2600,11 +2642,13 @@ class EditorController {
             GPNative.nativeAnnotationLoad(native.handle, notes.dump)
         }
         native.activeLayer().takeIf { it >= 0 }?.let { selectedLayer = it }
-        if (parsed.layers == null) return true
-        syncActiveMaterial(parsed.materials.firstOrNull())
-        val targetFrame = parsed.frame.coerceAtLeast(1)
-        native.selectFrameOrHold(targetFrame)
-        animation.setFrame(targetFrame)
+        // an armature-only document has no layers, but still starts with a clean history, saved state and view
+        if (parsed.layers != null) {
+            syncActiveMaterial(parsed.materials.firstOrNull())
+            val targetFrame = parsed.frame.coerceAtLeast(1)
+            native.selectFrameOrHold(targetFrame)
+            animation.setFrame(targetFrame)
+        }
         history.reset()
         document.markSaved()
         render()
@@ -2729,12 +2773,11 @@ class EditorController {
         if (rendererHandle == 0L || !activeLayerEditable()) return false
         if (fillRunning) return false // one fill at a time; a dropped tap must not create a material slot or change options
         stopPlayback() // the fill commits to the current frame: it must not move on
-        val slot = fillMaterialSlot() ?: return false
         GPNative.nativeSetFillOptionsEglRenderer(rendererHandle, fillLeak, fillDilate, fillBoundary)
         GPNative.nativeSetFillExtendEglRenderer(rendererHandle, fillExtend)
         GPNative.nativeSetFillModesEglRenderer(rendererHandle, fillExtendMode, fillLayerMode)
         GPNative.nativeSetFillPrecisionEglRenderer(rendererHandle, (fillPrecision / uiScale.coerceAtLeast(1f)).coerceAtLeast(0.05f), fillCollide) // Blender resolution at UI scale 1: the precision is per UI pixel
-        // the new slot (if one was made) is part of this fill's undo step
+        // the fill's material slot is made when the result is committed (a failed capture or a stale result must not leak one)
         // Blender's fill boundary search runs on a worker: only the mask capture (GL) and the stroke
         // commit hold the screen, so a tap no longer freezes it for half a second.
         val t0 = System.nanoTime()
@@ -2758,8 +2801,9 @@ class EditorController {
             catch (t: Throwable) { com.smitnk.projectgrease.CrashLog.event("FILL compute failed: ${t.javaClass.simpleName}: ${t.message}") }
             val computeMs = (System.nanoTime() - t1) / 1_000_000
             mainHandler.post {
-                fillRunning = false
+                // checked before clearing fillRunning: a stale callback must not clear the flag of a newer fill (detach clears it)
                 if (handle != rendererHandle || generation != rendererGeneration) return@post // the renderer is gone or replaced
+                fillRunning = false
                 val stale = found && (animation.currentFrame != capFrame || native.activeLayer() != capLayer || document.revision != capRevision)
                 if (stale) {
                     com.smitnk.projectgrease.CrashLog.event("FILL dropped: the drawing changed during the fill (frame $capFrame -> ${animation.currentFrame}, layer $capLayer -> ${native.activeLayer()}, revision $capRevision -> ${document.revision})")
@@ -2769,7 +2813,9 @@ class EditorController {
                     render()
                     return@post
                 }
-                val ok = found && handle == rendererHandle && generation == rendererGeneration && GPNative.nativeFillCommitEglRenderer(handle, slot, thickness)
+                val slot = fillMaterialSlot()
+                if (slot == null) { NativeSafe.fillDiscard(handle); lastFillEndMs = android.os.SystemClock.uptimeMillis(); render(); return@post }
+                val ok = found && GPNative.nativeFillCommitEglRenderer(handle, slot, thickness)
                 if (!ok) NativeSafe.fillDiscard(handle) // nothing committed: free the capture / job natively
                 noteIfSlow("fill ok=$ok", t0, t0)
                 com.smitnk.projectgrease.CrashLog.event("FILL at %.0f,%.0f slot $slot -> ok=$ok in ${(System.nanoTime() - t0) / 1_000_000} ms (capture $captureMs ms, outline $computeMs ms in the background)".format(x, y))
@@ -3262,20 +3308,27 @@ class EditorController {
     /** GPENCIL_OT_layer_remove: locked layers stay; the layer below becomes active. */
     fun deleteLayer(index:Int=selectedLayer):Boolean {
         gizmo = null
+        val previousLayer = selectedLayer
         selectedLayer = index
         // the layer's photos / video go with it (they stayed on screen until the project was reopened);
         // removed first so the layer's undo step holds the state without them
         val name = native.layerName(index)
         val sameName = (0 until native.layerCount()).count { native.layerName(it) == name }
         val saved = references.map { it.copy() }
+        var removedRef = false
         if (name != null && sameName == 1 && references.any { it.layer == name }) {
+            removedRef = true
             references.removeAll { it.layer == name }
             if (references.isEmpty()) references.add(Rotoscope())
             activeReference = 0
             rotoscopeChanged()
         }
         val ok = layerOperator("GPENCIL_OT_layer_remove")
-        if (!ok && references.size != saved.size) { references.clear(); references.addAll(saved); rotoscopeChanged() }
+        if (!ok) {
+            // size alone cannot tell: the blank Rotoscope added when the list emptied keeps it equal
+            if (removedRef) { references.clear(); references.addAll(saved); rotoscopeChanged() }
+            selectedLayer = previousLayer; native.selectLayer(previousLayer)
+        }
         return ok
     }
     fun renameLayer(index:Int=selectedLayer,name:String):Boolean {
@@ -3541,8 +3594,9 @@ class EditorController {
                 }
             }
         }
-        val alpha = java.nio.ByteBuffer.allocate(w * h); bmp.copyPixelsToBuffer(alpha); bmp.recycle()
-        val mask = BooleanArray(w * h) { alpha.get(it).toInt() != 0 }
+        val rowBytes = bmp.rowBytes // ALPHA_8 rows can be padded on some devices
+        val alpha = java.nio.ByteBuffer.allocate(rowBytes * h); bmp.copyPixelsToBuffer(alpha); bmp.recycle()
+        val mask = BooleanArray(w * h) { alpha.get(it / w * rowBytes + it % w).toInt() != 0 }
         val outlines = withHolesJoined(ImageTrace.trace(mask, w, h, 0.75f, 3))
         if (outlines.isEmpty()) { onMessage?.invoke("Merge: nothing to merge"); return false }
         history.beginBatch()
@@ -3778,6 +3832,8 @@ class EditorController {
         erasePath.clear(); eraseGesturePath.clear(); eraseGestureMarks = 0; eraseGestureSamples = 0; eraseGestureHits = 0; eraseGestureFilled = false
         if (native.handle != 0L) { runCatching { GPNative.nativeTakeEraseFillHits() }; GPNative.nativeEraseModal(native.handle, 2, false) }
         if (rendererHandle != 0L) GPNative.nativeClearPreviewStrokeEglRenderer(rendererHandle)
+        // a photo eraser drag in progress: drop its pixel buffers and show the stored images again
+        if (photoEditBuffers.isNotEmpty()) { photoEditBuffers.keys.forEach { rotoscopeShown.remove(it) }; photoEditBuffers.clear() }
         if (eraseGestureChanged) {
             eraseGestureChanged = false
             // undo + redo lands on the current step again without recording one, so the redo tail stays
@@ -4284,6 +4340,12 @@ class EditorController {
         if (ok) {
             // a memfile step from before armature Edit mode is Object mode again (the rig's mode is in it)
             if (rigActive && rig.exists) objectMode = rig.mode == RigController.MODE_OBJECT
+            else if (!rig.exists) rigActive = false // undoing the armature's creation
+            // the step may have removed the layer / material / vertex group the UI had selected
+            native.activeLayer().takeIf { it >= 0 }?.let { selectedLayer = it }
+            if (materials.activeMaterial >= native.materialCount()) materials.select(0)
+            if (weightPaintGroup >= native.vertexGroupCount()) weightPaintGroup = native.vertexGroupActive().coerceAtLeast(0)
+            validateGizmo()
             if (bezierEditing) bezierEditing = native.handle != 0L && GPNative.nativeCurveEditOn(native.handle)
             reapplyOnion()
             restoreSelectedStroke()
@@ -4294,7 +4356,7 @@ class EditorController {
         return ok
     }
     fun redo():Boolean {
-        if (warpActive) endWarp(true)
+        if (warpActive) endWarp(false) // committing would record a step and drop the redo tail
         cancelActiveGestures()
         return afterHistoryStep(history.redo())
     }
@@ -4625,6 +4687,8 @@ class EditorController {
     // ---- box / circle select tools ----
     private var areaStart:Pair<Float,Float>? = null
     private var areaFirstDab = true
+    private var circleBatchOpen = false
+    private fun endCircleBatch() { if (circleBatchOpen) { circleBatchOpen = false; if (history.isBatching) history.endBatch() } }
     /** Box being dragged (canvas units, x0 y0 x1 y1) for the overlay, or null. */
     var boxSelectRect:FloatArray? = null; private set
     fun circleSelectRadius():Float = brushes.size.coerceAtLeast(4f)

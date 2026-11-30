@@ -336,7 +336,7 @@ int project_grease_gp_delete_frame(ProjectGreaseGPHandle *handle, int frame_numb
 }
 int project_grease_gp_move_stroke(ProjectGreaseGPHandle *handle, int from, int to)
 {
-  return handle && handle->backend.move_stroke(from, to) ? 1 : 0;
+  return ensure_operator(handle) && handle->backend.move_stroke(from, to) ? 1 : 0;
 }
 
 int project_grease_gp_stroke_selected(ProjectGreaseGPHandle *handle, int index)

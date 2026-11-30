@@ -19,7 +19,9 @@ class AudioPlayback(private val context: Context) {
     private val handler = Handler(Looper.getMainLooper())
 
     private fun player(s: AudioStrip): MediaPlayer? = players[s] ?: runCatching {
-        MediaPlayer().apply { setDataSource(context, Uri.parse(s.uri)); prepare() }
+        val mp = MediaPlayer()
+        try { mp.apply { setDataSource(context, Uri.parse(s.uri)); prepare() } }
+        catch (t: Throwable) { runCatching { mp.release() }; throw t } // a failed prepare must not leak the native player
     }.onFailure { com.smitnk.projectgrease.CrashLog.event("AUDIO can't open ${s.name}: ${it.message}") }
         .getOrNull()?.also { players[s] = it; if (s.durationMs <= 0) s.durationMs = it.duration.toLong().coerceAtLeast(0) }
 
@@ -27,7 +29,7 @@ class AudioPlayback(private val context: Context) {
     fun sync(strips: List<AudioStrip>, playing: Boolean, frame: Int, fps: Int) {
         handler.removeCallbacksAndMessages(null)
         // strips removed since: release their players
-        players.keys.filter { s -> strips.none { it === s } }.forEach { runCatching { players.remove(it)?.apply { stop(); release() } } }
+        players.keys.filter { s -> strips.none { it === s } }.forEach { players.remove(it)?.let { p -> runCatching { p.stop() }; runCatching { p.release() } } }
         com.smitnk.projectgrease.CrashLog.event("AUDIO sync playing=$playing frame $frame: ${strips.size} clips, ${players.size} players")
         for (s in strips) {
             val p = players[s]

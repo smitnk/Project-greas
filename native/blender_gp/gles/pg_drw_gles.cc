@@ -170,6 +170,7 @@ struct PGContext {
   eGPUStencilTest stencil_test = GPU_STENCIL_NONE;
   GLuint present_prog = 0;
   bool failed = false;
+  bool ubo_too_big = false; /* GL_MAX_UNIFORM_BLOCK_SIZE is below the generated shaders' UBO sizes */
   /* Weight-view overlay objects: owned by the context (a new GL context must not see stale ids) */
   GPUTexture *wt_ramp = nullptr;
   GPUUniformBuf *wt_globals = nullptr;
@@ -662,6 +663,7 @@ static void draw_command(DRWShadingGroup *g, const PGCmd &cmd)
   if (dual >= 0 && (c.state & DRW_STATE_BLEND_ENABLED) == DRW_STATE_BLEND_CUSTOM) {
     /* GPU_BLEND_CUSTOM (ONE, SRC1_COLOR / ONE, SRC1_ALPHA) without dual-source blending: the
      * generated shader outputs SRC_1 then SRC_0 (tools/gles_shaders, gles_dual_source). */
+    const DRWState prev_state = c.state;
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
     glUniform1i(dual, 1);
@@ -670,7 +672,10 @@ static void draw_command(DRWShadingGroup *g, const PGCmd &cmd)
     glUniform1i(dual, 0);
     glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE); /* dst += SRC_0 */
     draw_command_once(g, cmd);
-    c.state = DRWState(~0u); /* blend function changed outside drw_state_set */
+    /* the blend function changed outside drw_state_set: force a full re-apply of the state this command
+     * group runs under, so the next command in the pass does not inherit the additive (ONE, ONE) blend */
+    c.state = DRWState(~0u);
+    drw_state_set(prev_state);
     return;
   }
   draw_command_once(g, cmd);
@@ -990,6 +995,13 @@ GPUTexture *DRW_texture_pool_query_2d(int w, int h, eGPUTextureFormat format, Dr
 /** \name Project Grease entry
  * \{ */
 
+#if defined(__ANDROID__) && __has_include(<android/log.h>)
+#  include <android/log.h>
+#  define PG_DRW_LOG(...) __android_log_print(ANDROID_LOG_ERROR, "ProjectGreaseGLES", __VA_ARGS__)
+#else
+#  define PG_DRW_LOG(...) (std::fprintf(stderr, __VA_ARGS__), std::fputc('\n', stderr))
+#endif
+
 static void context_init(PGContext &c)
 {
   std::memset(&c.scene, 0, sizeof(c.scene));
@@ -1046,6 +1058,19 @@ static void context_init(PGContext &c)
   if (BKE_gpencil_batch_cache_dirty_tag_cb == nullptr) BKE_gpencil_batch_cache_dirty_tag_cb = DRW_gpencil_batch_cache_dirty_tag;
   if (BKE_gpencil_batch_cache_free_cb == nullptr) BKE_gpencil_batch_cache_free_cb = DRW_gpencil_batch_cache_free;
   glGenVertexArrays(1, &c.vao);
+  /* The generated shaders declare drw_matrices / drw_infos with DRW_RESOURCE_CHUNK_LEN entries (64 KB /
+   * 32 KB) and a 24 KB material block: ES 3.x only guarantees 16 KB. Check the device limit once; when it
+   * is too small the shaders cannot link, so the engine reports "not drawn" (the presenter draws). */
+  {
+    GLint max_block = 0;
+    glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &max_block);
+    const size_t need = sizeof(ObjectMatrices) * (size_t)DRW_RESOURCE_CHUNK_LEN;
+    if (max_block > 0 && (size_t)max_block < need) {
+      c.ubo_too_big = true;
+      PG_DRW_LOG("GL_MAX_UNIFORM_BLOCK_SIZE %d < %zu needed by the GP engine shaders: engine disabled, using the fallback renderer",
+                  (int)max_block, need);
+    }
+  }
   c.initialized = true;
 }
 
@@ -1120,8 +1145,16 @@ static void frame_end(PGContext &c)
     c.frame_buffer_textures.clear();
   }
   glBindVertexArray(0);
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
   glUseProgram(0);
   glDisable(GL_BLEND);
+  /* the last engine pass may leave REVERSE_SUBTRACT / a non-default func / culling / unit n active:
+   * presenter overlays drawn after the engine must start from GL defaults */
+  glBlendEquation(GL_FUNC_ADD);
+  glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
+  glDisable(GL_CULL_FACE);
+  glActiveTexture(GL_TEXTURE0);
   glDisable(GL_DEPTH_TEST);
   glDisable(GL_STENCIL_TEST);
   glDisable(GL_RASTERIZER_DISCARD);
@@ -1282,6 +1315,7 @@ int pg_gp_engine_draw(bGPdata *gpd, int cfra, const PGGpEngineView *view)
   if (!c.initialized) {
     context_init(c);
   }
+  if (c.ubo_too_big) return 0;
   c.failed = false;
   c.cfra = cfra;
   c.frame.passes.clear();
@@ -1452,17 +1486,18 @@ int pg_gp_engine_present(int target_w, int target_h)
 
 /* Frees the GL objects the context owns. Only valid while the context that created them is
  * current; after a context loss the names are dead and must just be forgotten. */
+extern "C" int pg_gl_context_lost_flag; /* android_gpu_backend.cpp */
 static void pg_context_release_gl(PGContext &c)
 {
   if (c.wt_ramp) GPU_texture_free(c.wt_ramp);
   if (c.wt_globals) GPU_uniformbuf_free(c.wt_globals);
   for (GPUShader *&sh : c.wt_shader) { if (sh) GPU_shader_free(sh); sh = nullptr; }
-  if (c.wt_vao) glDeleteVertexArrays(1, &c.wt_vao);
+  if (c.wt_vao && !pg_gl_context_lost_flag) glDeleteVertexArrays(1, &c.wt_vao);
   c.wt_ramp = nullptr; c.wt_globals = nullptr; c.wt_vao = 0;
   for (PGPoolTex &p : c.pool) GPU_texture_free(p.tex);
   c.pool.clear();
   if (!c.frame_buffer_textures.empty()) {
-    glDeleteTextures((GLsizei)c.frame_buffer_textures.size(), c.frame_buffer_textures.data());
+    if (!pg_gl_context_lost_flag) glDeleteTextures((GLsizei)c.frame_buffer_textures.size(), c.frame_buffer_textures.data());
     c.frame_buffer_textures.clear();
   }
   GPU_FRAMEBUFFER_FREE_SAFE(c.dfbl.default_fb);
@@ -1474,9 +1509,9 @@ static void pg_context_release_gl(PGContext &c)
   if (c.matrices_ubo) GPU_uniformbuf_free(c.matrices_ubo);
   if (c.infos_ubo) GPU_uniformbuf_free(c.infos_ubo);
   c.view_ubo = c.matrices_ubo = c.infos_ubo = nullptr;
-  if (c.present_prog) glDeleteProgram(c.present_prog);
+  if (c.present_prog && !pg_gl_context_lost_flag) glDeleteProgram(c.present_prog);
   c.present_prog = 0;
-  if (c.vao) glDeleteVertexArrays(1, &c.vao);
+  if (c.vao && !pg_gl_context_lost_flag) glDeleteVertexArrays(1, &c.vao);
   c.vao = 0;
 }
 
@@ -1485,17 +1520,19 @@ static void pg_gp_engine_reset_impl(bool context_alive)
   /* Blender frees engine shaders when the draw manager drops a context (DRW_engines_free calls
    * DrawEngineType.engine_free): without it a new EGL context drew with dead GL names and the
    * strokes stayed invisible after the editor surface was recreated. engine_free issues GL calls,
-   * so on a lost context it is skipped (its CPU objects leak once per loss). */
-  if (context_alive && draw_engine_gpencil_type.engine_free) draw_engine_gpencil_type.engine_free();
+   * so on a lost context the GPU_*_free layer skips glDelete* (context-lost flag) while the engine
+   * still drops its CPU state and its static shader pointers (they held dead program names). */
+  if (!context_alive) pg_gpu_gles_set_context_lost(1);
+  if (draw_engine_gpencil_type.engine_free) draw_engine_gpencil_type.engine_free();
   if (G_pg != nullptr) {
-    if (context_alive) pg_context_release_gl(*G_pg);
+    pg_context_release_gl(*G_pg); /* with the lost flag set this only frees CPU objects */
     /* The CPU side goes too (engine_free above already dropped Blender's references to it): the
      * view-layer data as DRW's own free does (callback, then the storage), the per-engine vedata
      * lists, then the PGContext. A new one is built lazily by pgc() in the next context. The view-layer
      * callback releases GL uniform buffers, so it only runs while the context is alive. */
     PGContext *c = G_pg;
     G_pg = nullptr;
-    if (context_alive && c->view_layer_engine_data != nullptr) {
+    if (c->view_layer_engine_data != nullptr) {
       if (c->view_layer_engine_data_free) c->view_layer_engine_data_free(c->view_layer_engine_data);
       MEM_freeN(c->view_layer_engine_data);
     }
@@ -1505,6 +1542,7 @@ static void pg_gp_engine_reset_impl(bool context_alive)
     delete c;
     G_pg_live--;
   }
+  if (!context_alive) pg_gpu_gles_set_context_lost(0);
 }
 
 int pg_gp_engine_live_contexts(void) { return G_pg_live; }

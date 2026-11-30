@@ -25,9 +25,12 @@ struct PGV3DState {
   int cw = 1280, ch = 720;
   double last_ms = 0, sum_ms = 0, max_ms = 0;
   long frames = 0;
-  GLuint grid_prog = 0, grid_vbo = 0;
 };
 PGV3DState g_v3d;
+/* grid GL names: per EGL context (see arm_gl in android_gp_armature_overlay.inc) */
+struct GridGL { GLuint prog = 0, vbo = 0; };
+std::map<EGLContext, GridGL> g_grid_by_ctx;
+GridGL &grid_gl() { return g_grid_by_ctx[eglGetCurrentContext()]; }
 
 void v3d_ensure(int w, int h)
 {
@@ -102,16 +105,16 @@ const char *v3d_grid_fs =
     "#define GRID_LINE_SMOOTH_START (0.5 + DISC_RADIUS)\n"
     "#define GRID_LINE_SMOOTH_END (0.5 - DISC_RADIUS)\n"
     "#define GRID_LINE_STEP(dist) smoothstep(GRID_LINE_SMOOTH_START, GRID_LINE_SMOOTH_END, dist)\n"
-    "#define linearstep(p0, p1, v) (clamp(((v) - (p0)) / abs((p1) - (p0)), 0.0, 1.0))\n"
+    "#define linearstep(p0, p1, v) (clamp(((v) - (p0)) / max(abs((p1) - (p0)), 1e-6), 0.0, 1.0))\n"
     "float get_grid(vec2 co, vec2 fwidthCos, vec2 grid_scale){vec2 half_size=grid_scale/2.0;\n"
-    " vec2 grid_domain=abs(mod(co+half_size,grid_scale)-half_size); grid_domain/=fwidthCos;\n"
+    " vec2 grid_domain=abs(mod(co+half_size,grid_scale)-half_size); grid_domain/=max(fwidthCos,vec2(1e-6));\n"
     " float line_dist=min(grid_domain.x,grid_domain.y); return GRID_LINE_STEP(line_dist-line_size);}\n"
-    "vec3 get_axes(vec3 co, vec3 fwidthCos, float ls){vec3 axes_domain=abs(co); axes_domain/=fwidthCos;\n"
+    "vec3 get_axes(vec3 co, vec3 fwidthCos, float ls){vec3 axes_domain=abs(co); axes_domain/=max(fwidthCos,vec3(1e-6));\n"
     " return GRID_LINE_STEP(axes_domain-(ls+line_size));}\n"
     "void main(){vec3 P=local_pos*grid_size; vec3 dFdxPos=dFdx(P); vec3 dFdyPos=dFdy(P);\n"
     " vec3 fwidthPos=abs(dFdxPos)+abs(dFdyPos); P+=cameraPos*plane_axes; float dist,fade;\n"
     " bool is_persp=winmat[3][3]==0.0;\n"
-    " if(is_persp){vec3 V=cameraPos-P; dist=length(V); V/=dist; float angle;\n"
+    " if(is_persp){vec3 V=cameraPos-P; dist=length(V); V/=max(dist,1e-6); float angle;\n"
     "  if(flag_test(grid_flag,32))angle=V.y; else if(flag_test(grid_flag,64))angle=V.x; else angle=V.z;\n"
     "  angle=1.0-abs(angle); angle*=angle; fade=1.0-angle*angle;\n"
     "  fade*=1.0-smoothstep(0.0,grid_distance,dist-grid_distance);}\n"
@@ -161,7 +164,7 @@ const float V3D_ACTIVE[4] = {0xff * k255, 0xa0 * k255, 0x28 * k255, 1.0f}; /* TH
 
 bool v3d_grid_program()
 {
-  if (g_v3d.grid_prog) return true;
+  if (grid_gl().prog) return true;
   GLuint vs = compile_shader(GL_VERTEX_SHADER, v3d_grid_vs), fs = compile_shader(GL_FRAGMENT_SHADER, v3d_grid_fs);
   if (!vs || !fs) {
     if (vs) glDeleteShader(vs);
@@ -181,7 +184,7 @@ bool v3d_grid_program()
     glDeleteProgram(p);
     return false;
   }
-  g_v3d.grid_prog = p;
+  grid_gl().prog = p;
   /* DRW_cache_grid_get: 8 x 8 quads over -1 .. 1 */
   std::vector<float> pos;
   for (int i = 0; i < 8; i++)
@@ -189,8 +192,8 @@ bool v3d_grid_program()
       const float x0 = i / 4.0f - 1, x1 = (i + 1) / 4.0f - 1, y0 = j / 4.0f - 1, y1 = (j + 1) / 4.0f - 1;
       pos.insert(pos.end(), {x0, y0, x1, y0, x0, y1, x1, y0, x1, y1, x0, y1});
     }
-  glGenBuffers(1, &g_v3d.grid_vbo);
-  glBindBuffer(GL_ARRAY_BUFFER, g_v3d.grid_vbo);
+  glGenBuffers(1, &grid_gl().vbo);
+  glBindBuffer(GL_ARRAY_BUFFER, grid_gl().vbo);
   glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(pos.size() * sizeof(float)), pos.data(), GL_STATIC_DRAW);
   glBindBuffer(GL_ARRAY_BUFFER, 0);
   return true;
@@ -221,7 +224,7 @@ void v3d_draw_grid()
     steps[i] = grid_scale * float(subdiv);
     subdiv *= v.gridsubdiv;
   }
-  const GLuint p = g_v3d.grid_prog;
+  const GLuint p = grid_gl().prog;
   glUseProgram(p);
   glUniformMatrix4fv(glGetUniformLocation(p, "viewmat"), 1, GL_FALSE, &v.viewmat[0][0]);
   glUniformMatrix4fv(glGetUniformLocation(p, "winmat"), 1, GL_FALSE, &v.winmat[0][0]);
@@ -238,7 +241,7 @@ void v3d_draw_grid()
   glUniform4fv(glGetUniformLocation(p, "colorGridAxisX"), 1, V3D_AXIS_X);
   glUniform4fv(glGetUniformLocation(p, "colorGridAxisY"), 1, V3D_AXIS_Y);
   glUniform4fv(glGetUniformLocation(p, "colorGridAxisZ"), 1, V3D_AXIS_Z);
-  glBindBuffer(GL_ARRAY_BUFFER, g_v3d.grid_vbo);
+  glBindBuffer(GL_ARRAY_BUFFER, grid_gl().vbo);
   glEnableVertexAttribArray(0);
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
   glEnable(GL_BLEND); /* DRW_STATE_BLEND_ALPHA */

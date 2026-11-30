@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include "DNA_gpencil_legacy_types.h"
 #include "project_grease_blender_mod2.h"
 
@@ -121,6 +122,8 @@ int pg_time_remap(const float *p, int scene_sfra, int scene_efra, int cfra)
     int *segment_arr;
     int start, end;
     if (segments_len > 0) {
+      /* 64-bit sum + cap: unclamped seg fields overflow int and undersize the calloc. */
+      int64_t seq64 = 0;
       for (int i = 0; i < segments_len; i++) {
         start = segments[i].seg_start;
         end = segments[i].seg_end;
@@ -130,12 +133,16 @@ int pg_time_remap(const float *p, int scene_sfra, int scene_efra, int cfra)
         }
 
         if (segments[i].seg_mode == 2 /* GP_TIME_SEG_MODE_PINGPONG */) {
-          sequence_length += ((end - start) * segments[i].seg_repeat) * 2 + 1;
+          seq64 += (((int64_t)end - start) * segments[i].seg_repeat) * 2 + 1;
         }
         else {
-          sequence_length += ((end - start + 1) * segments[i].seg_repeat);
+          seq64 += (((int64_t)end - start + 1) * segments[i].seg_repeat);
+        }
+        if (seq64 > (int64_t)(1 << 24) || seq64 < 0) {
+          return cfra;
         }
       }
+      sequence_length = (int)seq64;
       segment_arr = calloc((size_t)(sequence_length + 1), sizeof(int));
       if (segment_arr == NULL) return cfra;
 

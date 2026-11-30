@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
+#include <stdint.h>
 /* Focused Blender 3.6.23 lasso helper required by Legacy GP lasso selection.
  * Kept here instead of linking the full blenlib lasso/math-geometry closure. */
 static bool project_grease_isect_point_poly_v2_int(
@@ -8,9 +9,10 @@ static bool project_grease_isect_point_poly_v2_int(
   bool isect = false;
   for (i = 0, j = nr - 1; i < nr; j = i++) {
     if (((verts[i][1] > pt[1]) != (verts[j][1] > pt[1])) &&
-        (pt[0] <
-         (verts[j][0] - verts[i][0]) * (pt[1] - verts[i][1]) /
-                 (verts[j][1] - verts[i][1]) +
+        /* int64 math: the int product overflows; truncating division kept as in Blender. */
+        (int64_t(pt[0]) <
+         (int64_t(verts[j][0]) - verts[i][0]) * (int64_t(pt[1]) - verts[i][1]) /
+                 (int64_t(verts[j][1]) - verts[i][1]) +
              verts[i][0])) {
       isect = !isect;
     }
@@ -161,7 +163,11 @@ static int project_grease_isect_line_line_epsilon_v3(
 
   cross_v3_v3v3(ab, a, b);
   cross_v3_v3v3(cb, c, b);
-  mul_v3_fl(a, dot_v3v3(cb, ab) / dot_v3v3(ab, ab));
+  const float div2 = dot_v3v3(ab, ab);
+  if (div2 == 0.0f) {
+    return 0; /* cancellation after the projection can zero ab; 0/0 would be NaN */
+  }
+  mul_v3_fl(a, dot_v3v3(cb, ab) / div2);
   add_v3_v3v3(r_i1, v1, a);
   sub_v3_v3v3(r_i2, r_i1, t);
   return 2;

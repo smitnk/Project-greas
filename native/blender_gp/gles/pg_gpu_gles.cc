@@ -66,6 +66,9 @@ struct GPUFrameBuffer {
   int w = 0, h = 0;
 };
 
+extern "C" int pg_gl_context_lost_flag; /* android_gpu_backend.cpp */
+void pg_gpu_gles_set_context_lost(int lost) { pg_gl_context_lost_flag = lost; }
+
 static std::string g_last_error;
 static GPUFrameBuffer *g_active_fb = nullptr;
 static GLint g_backbuffer = 0;
@@ -108,8 +111,33 @@ static bool has_ext(const char *name)
   return false;
 }
 
+static int g_float_color = -1; /* -1 unknown, 0 no, 1 float / half-float colour attachments renderable */
+
 /* The GL context changed: probe the API level again on the next pg_gles_api(). */
-void pg_gles_api_reset(void) { g_api = -1; }
+void pg_gles_api_reset(void)
+{
+  g_api = -1;
+  g_float_color = -1;
+}
+
+/* Are RGBA16F (and R16F / RG16F) colour attachments renderable? Not guaranteed on GLES 3.x without
+ * GL_EXT_color_buffer_float / _half_float; textures of those formats fall back to 8-bit when not. A
+ * 3.2 context keeps the float formats (the extension is part of ES 3.2). */
+static bool float_color_ok()
+{
+  if (g_float_color < 0) {
+    const char *v = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+    int maj = 0, min = 0;
+    if (!v) return true; /* no context yet: assume yes, do not cache */
+    const bool es32 = std::sscanf(v, "OpenGL ES %d.%d", &maj, &min) == 2 && (maj > 3 || (maj == 3 && min >= 2));
+    g_float_color = (es32 && !std::getenv("PG_FORCE_GLES31")) || has_ext("GL_EXT_color_buffer_float") ||
+                            has_ext("GL_EXT_color_buffer_half_float")
+                        ? 1
+                        : 0;
+    if (!g_float_color) PG_GLES_LOG("no float colour attachments (GL_EXT_color_buffer_float): RGBA16F -> RGBA8");
+  }
+  return g_float_color == 1;
+}
 
 int pg_gles_api(void)
 {
@@ -323,7 +351,7 @@ void GPU_shader_free(GPUShader *shader)
   if (shader == nullptr) {
     return;
   }
-  if (shader->program) {
+  if (shader->program && !pg_gl_context_lost_flag) {
     glDeleteProgram(shader->program);
   }
   delete shader;
@@ -388,7 +416,7 @@ void GPU_uniformbuf_free(GPUUniformBuf *ubo)
   if (ubo == nullptr) {
     return;
   }
-  glDeleteBuffers(1, &ubo->id);
+  if (!pg_gl_context_lost_flag) glDeleteBuffers(1, &ubo->id);
   delete ubo;
 }
 
@@ -412,6 +440,16 @@ struct PGGLFormat {
 
 static PGGLFormat pg_gl_format(eGPUTextureFormat f)
 {
+  if (!float_color_ok()) {
+    /* 16-bit float render targets are not guaranteed: use 8-bit ones (the data upload path converts) */
+    switch (f) {
+      case GPU_RGBA16F: return {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, false, false, false};
+      case GPU_R16: case GPU_R16F: return {GL_R8, GL_RED, GL_UNSIGNED_BYTE, false, false, false};
+      case GPU_RG16F: return {GL_RG8, GL_RG, GL_UNSIGNED_BYTE, false, false, false};
+      case GPU_R11F_G11F_B10F: return {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, false, false, false};
+      default: break;
+    }
+  }
   switch (f) {
     case GPU_RGBA8: return {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, false, false, false};
     case GPU_RGBA16F: return {GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, false, false, true};
@@ -531,7 +569,7 @@ void GPU_texture_free(GPUTexture *texture)
   if (texture == nullptr) {
     return;
   }
-  glDeleteTextures(1, &texture->id);
+  if (!pg_gl_context_lost_flag) glDeleteTextures(1, &texture->id);
   delete texture;
 }
 
@@ -584,7 +622,7 @@ void GPU_framebuffer_free(GPUFrameBuffer *framebuffer)
   if (g_active_fb == framebuffer) {
     g_active_fb = nullptr;
   }
-  if (framebuffer->id) {
+  if (framebuffer->id && !pg_gl_context_lost_flag) {
     glDeleteFramebuffers(1, &framebuffer->id);
   }
   delete framebuffer;

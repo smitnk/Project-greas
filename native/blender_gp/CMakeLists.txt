@@ -62,7 +62,6 @@ set(PROJECT_GREASE_GP_MINIMAL_BLENLIB_SOURCES
   "${BLENDER_SOURCE_DIR}/source/blender/blenlib/intern/math_vector.c"
   "${BLENDER_SOURCE_DIR}/source/blender/blenlib/intern/math_rotation.c"
   "${BLENDER_SOURCE_DIR}/source/blender/blenlib/intern/array_utils.c"
-  "${BLENDER_SOURCE_DIR}/source/blender/blenkernel/intern/deform.cc"
   "${BLENDER_SOURCE_DIR}/source/blender/blenkernel/intern/gpencil_curve_legacy.c"
   "${BLENDER_SOURCE_DIR}/source/blender/makesdna/intern/dna_utils.c"
   "${BLENDER_SOURCE_DIR}/source/blender/blenlib/intern/math_geom.c"
@@ -73,7 +72,6 @@ set(PROJECT_GREASE_GP_MINIMAL_BLENLIB_SOURCES
 set(PROJECT_GREASE_GP_ENGINE_C_SOURCES
   ${PROJECT_GREASE_GP_CURVE_FIT_SOURCES}
   ${PROJECT_GREASE_GP_MINIMAL_BLENLIB_SOURCES}
-  "${BLENDER_SOURCE_DIR}/source/blender/blenkernel/intern/gpencil_curve_legacy.c"
   "${BLENDER_SOURCE_DIR}/source/blender/editors/gpencil_legacy/gpencil_utils.c"
 )
 
@@ -81,6 +79,8 @@ set(PROJECT_GREASE_GP_ENGINE_CXX_SOURCES
   project_grease_gp_backend.cpp
   project_grease_gp_engine.cpp
   project_grease_legacy_build.cpp
+  # deform.cc is C++: compile it as CXX, not through the LANGUAGE C set
+  "${BLENDER_SOURCE_DIR}/source/blender/blenkernel/intern/deform.cc"
   # Exact Blender 3.6.23 Legacy GP BKE geometry implementation. This closes
   # fill triangulation, point deletion, flip, subdivide and close without
   # reimplementing those algorithms in Project Grease.

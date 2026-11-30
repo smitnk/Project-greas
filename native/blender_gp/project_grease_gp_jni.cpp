@@ -16,7 +16,7 @@ namespace {
 
 /* A handle is a registry token, not a pointer: a freed / reused / foreign one resolves to nullptr,
  * which every project_grease_gp_* entry point refuses. */
-ProjectGreaseGPHandle *from_handle(jlong value)
+pg_handles::Ref<ProjectGreaseGPHandle> from_handle(jlong value)
 {
   return pg_handles::Registry<ProjectGreaseGPHandle>::get(value);
 }
@@ -42,7 +42,9 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeDestroy(
     JNIEnv *, jobject, jlong handle)
 {
   // remove() first: a second destroy of the same token finds nothing and frees nothing
-  project_grease_gp_destroy(pg_handles::Registry<ProjectGreaseGPHandle>::remove(handle));
+  // (waits for in-flight calls that still hold a lease before freeing)
+  auto owned = pg_handles::Registry<ProjectGreaseGPHandle>::remove_and_wait(handle);
+  project_grease_gp_destroy(owned.get());
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -77,6 +79,7 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeCreateLayer(
     JNIEnv *env, jobject, jlong handle, jstring name)
 {
+  if (!name) return JNI_FALSE;
   const char *chars = env->GetStringUTFChars(name, nullptr);
   if (!chars) return JNI_FALSE;
   const int result = project_grease_gp_create_layer(from_handle(handle), chars);
@@ -140,6 +143,7 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeRenameLayer(
     JNIEnv *env, jobject, jlong handle, jint index, jstring name)
 {
+  if (!name) return JNI_FALSE;
   const char *chars = env->GetStringUTFChars(name, nullptr);
   if (!chars) return JNI_FALSE;
   const int result = project_grease_gp_rename_layer(from_handle(handle), index, chars);
@@ -380,7 +384,7 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeCreatePolyline(
     JNIEnv *env, jobject, jlong handle, jfloatArray points_xy, jint count,
     jint material_index, jfloat thickness, jboolean cyclic)
 {
-  if (!points_xy || count < 2 || env->GetArrayLength(points_xy) < count * 2) {
+  if (!points_xy || count < 2 || static_cast<int64_t>(env->GetArrayLength(points_xy)) < static_cast<int64_t>(count) * 2) {
     return JNI_FALSE;
   }
 
@@ -568,7 +572,7 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeLassoSelect(
     JNIEnv *env, jobject, jlong handle, jfloatArray points_xy, jint count,
     jboolean additive, jfloat px_per_unit)
 {
-  if (!points_xy || count < 3 || env->GetArrayLength(points_xy) < count * 2) {
+  if (!points_xy || count < 3 || static_cast<int64_t>(env->GetArrayLength(points_xy)) < static_cast<int64_t>(count) * 2) {
     return 0;
   }
   std::vector<jfloat> xy(static_cast<size_t>(count) * 2u);
@@ -641,8 +645,8 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeAddStroke(
     jfloatArray point_colors)
 {
   if (!points || !info_values || !point_colors || count < 1 ||
-      env->GetArrayLength(points) < count * 6 || env->GetArrayLength(info_values) < 8 ||
-      env->GetArrayLength(point_colors) < count * 4) {
+      static_cast<int64_t>(env->GetArrayLength(points)) < static_cast<int64_t>(count) * 6 || env->GetArrayLength(info_values) < 8 ||
+      static_cast<int64_t>(env->GetArrayLength(point_colors)) < static_cast<int64_t>(count) * 4) {
     return JNI_FALSE;
   }
   std::vector<jfloat> raw(static_cast<size_t>(count) * 6u);
@@ -760,6 +764,7 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeVertexGroupRename(JNIE
 {
   if (!name) return JNI_FALSE;
   const char *chars = env->GetStringUTFChars(name, nullptr);
+  if (!chars) return JNI_FALSE;
   const int ok = project_grease_gp_vertex_group_rename(from_handle(handle), group, chars);
   env->ReleaseStringUTFChars(name, chars);
   return ok != 0;
@@ -1419,7 +1424,7 @@ extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeAnnotationDump(
     JNIEnv *env, jobject, jlong handle)
 {
-  ProjectGreaseGPHandle *h = from_handle(handle);
+  auto h = from_handle(handle);
   const int need = project_grease_gp_annotation_dump(h, nullptr, 0);
   if (need <= 0) return nullptr;
   std::vector<float> data(static_cast<size_t>(need));
@@ -1514,7 +1519,7 @@ extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeArmatureQuery(
     JNIEnv *env, jobject, jlong handle, jint what, jint bone, jfloat x)
 {
-  ProjectGreaseGPHandle *h = from_handle(handle);
+  auto h = from_handle(handle);
   const int n = project_grease_gp_armature_query(h, what, bone, x, nullptr, 0);
   if (n <= 0) return env->NewFloatArray(0);
   std::vector<float> out(static_cast<size_t>(n));
@@ -1536,7 +1541,7 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeArmatureBoneName(
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeArmatureJson(JNIEnv *env, jobject, jlong handle)
 {
-  ProjectGreaseGPHandle *h = from_handle(handle);
+  auto h = from_handle(handle);
   const int n = project_grease_gp_armature_json(h, nullptr, 0);
   std::vector<char> out(static_cast<size_t>(n) + 1, '\0');
   if (n > 0) project_grease_gp_armature_json(h, out.data(), n + 1);

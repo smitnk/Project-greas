@@ -135,6 +135,12 @@ bGPDstroke *pg_gp_interpolate_strokes(bGPdata *gpd, const bGPDstroke *from, cons
     p->pressure += (q->pressure - p->pressure) * t;
     p->strength += (q->strength - p->strength) * t;
   }
+  if (a->dvert != NULL) {
+    for (int i = n; i < a->totpoints; i++) {
+      MEM_SAFE_FREE(a->dvert[i].dw); /* the dropped points' weights are not reachable after the truncation */
+      a->dvert[i].totweight = 0;
+    }
+  }
   a->totpoints = n;
   a->thickness = (short)lroundf((float)from->thickness + ((float)to->thickness - (float)from->thickness) * t);
   BKE_gpencil_free_stroke(b);

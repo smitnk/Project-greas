@@ -16,6 +16,10 @@
 #include "gpu_index_buffer_private.hh"
 #include "gpu_vertex_buffer_private.hh"
 
+/* Set while the EGL context is lost (pg_gpu_gles_set_context_lost): GPU objects are then freed on the CPU
+ * side only, their GL names died with the context and glDelete* on them would hit another context's names. */
+extern "C" int pg_gl_context_lost_flag = 0;
+
 namespace blender::gpu {
 
 class AndroidVertBuf final : public VertBuf {
@@ -62,7 +66,7 @@ class AndroidVertBuf final : public VertBuf {
   void release_data() override
   {
     if (vbo_id_ != 0) {
-      glDeleteBuffers(1, &vbo_id_);
+      if (!pg_gl_context_lost_flag) glDeleteBuffers(1, &vbo_id_);
       vbo_id_ = 0;
     }
     MEM_SAFE_FREE(data);
@@ -119,7 +123,7 @@ class AndroidIndexBuf final : public IndexBuf {
   ~AndroidIndexBuf() override
   {
     if (ibo_id_ != 0) {
-      glDeleteBuffers(1, &ibo_id_);
+      if (!pg_gl_context_lost_flag) glDeleteBuffers(1, &ibo_id_);
       ibo_id_ = 0;
     }
   }
@@ -179,7 +183,7 @@ class AndroidBatch final : public Batch {
   ~AndroidBatch() override
   {
     if (vao_id_ != 0) {
-      glDeleteVertexArrays(1, &vao_id_);
+      if (!pg_gl_context_lost_flag) glDeleteVertexArrays(1, &vao_id_);
       vao_id_ = 0;
     }
   }
@@ -192,13 +196,15 @@ class AndroidBatch final : public Batch {
     auto *vbo = static_cast<AndroidVertBuf *>(unwrap(verts[0]));
     auto *ibo = static_cast<AndroidIndexBuf *>(unwrap(elem));
 
-    vbo->bind();
-    ibo->bind();
-
+    /* This batch's VAO first: vbo / ibo bind() would otherwise change the element buffer of whichever
+     * VAO happened to be bound. */
     if (vao_id_ == 0) {
       glGenVertexArrays(1, &vao_id_);
     }
     glBindVertexArray(vao_id_);
+
+    vbo->bind();
+    ibo->bind();
 
     glBindBuffer(GL_ARRAY_BUFFER, vbo->gl_handle());
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo->gl_handle());
@@ -214,9 +220,19 @@ class AndroidBatch final : public Batch {
       glEnableVertexAttribArray(location);
 
       if (attr.fetch_mode == GPU_FETCH_INT) {
+        GLenum int_type = GL_INT;
+        switch (static_cast<GPUVertCompType>(attr.comp_type)) {
+          case GPU_COMP_I8: int_type = GL_BYTE; break;
+          case GPU_COMP_U8: int_type = GL_UNSIGNED_BYTE; break;
+          case GPU_COMP_I16: int_type = GL_SHORT; break;
+          case GPU_COMP_U16: int_type = GL_UNSIGNED_SHORT; break;
+          case GPU_COMP_I32: int_type = GL_INT; break;
+          case GPU_COMP_U32: int_type = GL_UNSIGNED_INT; break;
+          default: break;
+        }
         glVertexAttribIPointer(location,
                                static_cast<GLint>(attr.comp_len),
-                               GL_INT,
+                               int_type,
                                stride,
                                offset);
       }
@@ -224,18 +240,25 @@ class AndroidBatch final : public Batch {
         GLenum type = GL_FLOAT;
         switch (static_cast<GPUVertCompType>(attr.comp_type)) {
           case GPU_COMP_F32: type = GL_FLOAT; break;
+          case GPU_COMP_I8: type = GL_BYTE; break;
+          case GPU_COMP_U8: type = GL_UNSIGNED_BYTE; break;
+          case GPU_COMP_I16: type = GL_SHORT; break;
+          case GPU_COMP_U16: type = GL_UNSIGNED_SHORT; break;
           case GPU_COMP_I32: type = GL_INT; break;
           case GPU_COMP_U32: type = GL_UNSIGNED_INT; break;
           default: BLI_assert(false); break;
         }
+        /* GPU_FETCH_INT_TO_FLOAT_UNIT: integers normalised to 0..1 / -1..1 */
+        const GLboolean normalized = attr.fetch_mode == GPU_FETCH_INT_TO_FLOAT_UNIT ? GL_TRUE : GL_FALSE;
         glVertexAttribPointer(location,
                               static_cast<GLint>(attr.comp_len),
                               type,
-                              GL_FALSE,
+                              normalized,
                               stride,
                               offset);
       }
     }
+    glBindVertexArray(0); /* leave no VAO bound (draw() binds it again) */
   }
 
   void draw(int v_first, int v_count, int i_first, int i_count) override
@@ -244,7 +267,17 @@ class AndroidBatch final : public Batch {
     auto *ibo = static_cast<AndroidIndexBuf *>(unwrap(elem));
     glBindVertexArray(vao_id_);
 
-    const GLenum primitive = prim_type == GPU_PRIM_TRIS ? GL_TRIANGLES : GL_POINTS;
+    GLenum primitive = GL_POINTS;
+    switch (prim_type) {
+      case GPU_PRIM_POINTS: primitive = GL_POINTS; break;
+      case GPU_PRIM_LINES: primitive = GL_LINES; break;
+      case GPU_PRIM_TRIS: primitive = GL_TRIANGLES; break;
+      case GPU_PRIM_LINE_STRIP: primitive = GL_LINE_STRIP; break;
+      case GPU_PRIM_LINE_LOOP: primitive = GL_LINE_LOOP; break;
+      case GPU_PRIM_TRI_STRIP: primitive = GL_TRIANGLE_STRIP; break;
+      case GPU_PRIM_TRI_FAN: primitive = GL_TRIANGLE_FAN; break;
+      default: break;
+    }
     const uint index_offset = ibo->index_start_get() + static_cast<uint>(i_first);
     const void *index_offset_ptr = reinterpret_cast<const void *>(
         static_cast<uintptr_t>(index_offset) *

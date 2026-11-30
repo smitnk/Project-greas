@@ -44,7 +44,7 @@ static void gpf_clear_all_strokes(bGPDframe *gpf)
 
 static void reduce_stroke_points(bGPdata *gpd, bGPDframe *gpf, bGPDstroke *gps, const int points_num, const int transition)
 {
-  if ((points_num == 0) || (gps->points == NULL)) {
+  if ((points_num <= 0) || (gps->points == NULL)) { /* <0 would wrap to a huge size_t below */
     clear_stroke(gpf, gps);
     return;
   }
@@ -189,7 +189,7 @@ static void build_sequential(const PGBuildParams *mmd, bGPdata *gpd, bGPDframe *
       }
     }
     float gp_build_speedfactor = mmd->speed_fac > 0.0f ? mmd->speed_fac : 1.2f;
-    if (next_framenum >= 0 && (framenum + sumtime * fps / gp_build_speedfactor) > next_framenum) {
+    if (next_framenum >= 0 && next_framenum > framenum && (framenum + sumtime * fps / gp_build_speedfactor) > next_framenum) {
       gp_build_speedfactor = sumtime * fps / (next_framenum - framenum);
     }
     for (i = 0; i < sumpoints; i++) {

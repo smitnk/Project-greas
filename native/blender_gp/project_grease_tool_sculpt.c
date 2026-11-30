@@ -1468,6 +1468,7 @@ int pg_sculpt_session_sample(PGSculptSession *s, float x, float y, float pressur
   if ((gso->mval[0] == gso->mval_prev[0]) && (gso->mval[1] == gso->mval_prev[1])) {
     return 0;
   }
+  if (!isfinite(pressure)) pressure = 1.0f; /* NaN passes both the >= test and clamp_f */
   gso->pressure = (pressure >= 0.99f) ? 1.0f : clamp_f(pressure, 0.0f, 1.0f);
   const int radius = (brush->flag & GP_BRUSH_USE_PRESSURE) ? gso->brush->size * gso->pressure :
                                                              gso->brush->size;

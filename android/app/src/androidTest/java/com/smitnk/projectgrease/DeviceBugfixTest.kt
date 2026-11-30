@@ -725,4 +725,105 @@ class DeviceBugfixTest {
         assertEquals("no key created", keysBefore, onUi { controller.frameNumbers().toList() })
         assertTrue("no batch left open", !onUi { controller.history.isBatching })
     }
+
+    /** attachRenderer reset only the native history: the Kotlin extras per step stayed, off by one from native steps. */
+    @Test fun historyInSyncAfterAttachRenderer() {
+        drag(200f to 300f, 1000f to 300f)
+        assertTrue("an edit step exists", onUi { controller.history.stepCount } >= 2)
+        onUi { controller.attachRenderer(controller.rendererHandleOrZero()) }
+        rule.waitForIdle()
+        assertEquals("one baseline step", 1, onUi { controller.history.stepCount })
+        assertEquals(0, onUi { controller.history.stepIndex })
+        // a Kotlin-side extra (reference frames) recorded in step 1 must come back when undo returns to step 0
+        onUi { controller.showReferenceOnlyHere(true) }
+        assertEquals(1, onUi { controller.history.stepIndex })
+        assertEquals(listOf(1), onUi { controller.rotoscope.onFrames.toList() })
+        onUi { controller.undo() }
+        assertEquals(0, onUi { controller.history.stepIndex })
+        assertTrue("step 0 extras restored", onUi { controller.rotoscope.onFrames.isEmpty() })
+    }
+
+    /** Circle Select selects on every touch sample: the whole drag is one undo step. */
+    @Test fun circleSelectDragIsOneUndoStep() {
+        drag(200f to 300f, 1000f to 300f)
+        onUi { controller.setMode(GreaseMode.EDIT); controller.selectTool(GreaseTool.CIRCLE_SELECT) }
+        val before = onUi { controller.history.stepIndex }
+        drag(150f to 300f, 1050f to 300f, steps = 20)
+        assertTrue("no batch left open", !onUi { controller.history.isBatching })
+        assertEquals("one step for the whole drag", before + 1, onUi { controller.history.stepIndex })
+        assertEquals(before + 1, onUi { controller.history.stepCount } - 1)
+    }
+
+    /** Redo while a warp is open cancels the warp: it must not record a step that drops the redo tail. */
+    @Test fun redoDuringWarpKeepsRedoStack() {
+        drag(200f to 300f, 1000f to 300f)
+        drag(200f to 500f, 1000f to 500f)
+        val steps = onUi { controller.history.stepCount }
+        onUi { controller.undo() }
+        assertTrue("redo available", onUi { controller.history.canRedo })
+        assertTrue("warp opens", onUi { controller.beginWarp() })
+        onUi { controller.dragWarp(-1, 40f, 0f) }
+        assertTrue(onUi { controller.warpActive })
+        onUi { controller.redo() }
+        assertTrue("warp closed", !onUi { controller.warpActive })
+        assertEquals("the redo step was applied, none was added", steps, onUi { controller.history.stepCount })
+        assertEquals(steps - 1, onUi { controller.history.stepIndex })
+        assertEquals("both strokes are back", 2, strokes().size)
+    }
+
+    // ---- audit A: export / import robustness ----
+    /** 24 frames to MP4: the bounded encoder loops must finish well inside a timeout, and the file must decode. */
+    @Test fun mp4Export24FramesFinishesAndDecodes() {
+        drag(200f to 300f, 1000f to 300f)
+        assertEquals(null, onUi {
+            controller.applyProjectSettings(com.smitnk.projectgrease.editor.ProjectSettings().apply {
+                width = controller.document.canvasWidth; height = controller.document.canvasHeight; fps = 24; frameStart = 1; frameEnd = 24
+            })
+        })
+        val file = java.io.File(rule.activity.cacheDir, "export24.mp4")
+        val t0 = SystemClock.elapsedRealtime()
+        val frames = onUi { com.smitnk.projectgrease.ui.VideoExport.exportToFile(controller, file) }
+        val ms = SystemClock.elapsedRealtime() - t0
+        assertEquals(24, frames)
+        assertTrue("24 frames took $ms ms", ms < 60_000)
+        val r = android.media.MediaMetadataRetriever()
+        try {
+            r.setDataSource(file.absolutePath)
+            val last = r.getFrameAtIndex(23)
+            assertTrue("last frame decodes", last != null && last.width > 0)
+        } finally { r.release() }
+    }
+
+    /** Malformed path data (a letter where a number belongs, packed arc flags, an overflowing exponent) is skipped, never thrown. */
+    @Test fun svgImportMalformedPathDoesNotCrash() {
+        val svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M10 Z\"/><path d=\"M0 0 A5 5 0 011 5 5\"/>" +
+            "<path d='M 1e999 0 L 5 5'/><g/><path d=\"M 0 0 L 10 10\"/><defs><path d=\"M 0 0 L 99 99\"/></defs></svg>"
+        val strokes = com.smitnk.projectgrease.editor.SvgImport.parse(svg)
+        assertTrue("the drawable line survives, the definition does not", strokes.any { s -> s.points.size == 2 && s.points[1][0] == 10f } &&
+            strokes.none { s -> s.points.any { p -> p[0] == 99f } })
+        assertTrue(strokes.all { s -> s.points.all { p -> p[0].isFinite() && p[1].isFinite() } })
+    }
+
+    /** A 20 minute silent strip is mixed in chunks: the old whole-timeline float array (600 MB) would have run out of memory. */
+    @Test fun audioMixOfLongSilentStripDoesNotOom() {
+        val rate = 8000
+        val seconds = 20 * 60
+        val wav = java.io.File(rule.activity.cacheDir, "silent20min.wav")
+        java.io.DataOutputStream(java.io.BufferedOutputStream(wav.outputStream())).use { o ->
+            val bytes = seconds * rate * 2
+            fun le(v: Int) { o.write(v and 255); o.write(v shr 8 and 255); o.write(v shr 16 and 255); o.write(v shr 24 and 255) }
+            fun le16(v: Int) { o.write(v and 255); o.write(v shr 8 and 255) }
+            o.writeBytes("RIFF"); le(36 + bytes); o.writeBytes("WAVEfmt "); le(16); le16(1); le16(1); le(rate); le(rate * 2); le16(2); le16(16)
+            o.writeBytes("data"); le(bytes)
+            val chunk = ByteArray(1 shl 16); var left = bytes
+            while (left > 0) { val n = minOf(left, chunk.size); o.write(chunk, 0, n); left -= n }
+        }
+        val strip = com.smitnk.projectgrease.editor.AudioStrip(android.net.Uri.fromFile(wav).toString(), "silent")
+        strip.durationMs = seconds * 1000L
+        val fps = 24
+        val encoded = com.smitnk.projectgrease.ui.AudioMix.encodeForExport(rule.activity, listOf(strip), fps, 1, seconds * fps)
+        // a phone without a WAV decoder gives null (nothing audible); either way no OutOfMemoryError escapes
+        if (encoded != null) assertTrue("encoded samples", encoded.samples.isNotEmpty())
+        wav.delete()
+    }
 }

@@ -25,10 +25,13 @@ void pg_curve_init_linear(PGCurve *c)
 int pg_curve_set(PGCurve *c, const float *xy, int count)
 {
   if (c == NULL || xy == NULL || count < 2 || count > PG_CURVE_MAX_POINTS) return 0;
+  /* Validate before the memset so a bad point leaves the existing curve intact. */
+  for (int i = 0; i < 2 * count; i++) {
+    if (!isfinite(xy[i])) return 0;
+  }
   memset(c, 0, sizeof(*c));
   for (int i = 0; i < count; i++) {
     float x = xy[2 * i], y = xy[2 * i + 1];
-    if (!isfinite(x) || !isfinite(y)) return 0;
     x = x < 0 ? 0 : (x > 1 ? 1 : x);
     y = y < 0 ? 0 : (y > 1 ? 1 : y);
     /* insertion by x, as sort_curvepoints after editing */
@@ -249,6 +252,9 @@ float pg_easing_elastic(int mode, float t, float amplitude, float period)
 {
   if (!isfinite(t)) return 0.0f;
   t = t < 0 ? 0 : (t > 1 ? 1 : t);
+  /* 0 selects the easing defaults; NaN/Inf would poison the result. */
+  if (!isfinite(amplitude)) amplitude = 0.0f;
+  if (!isfinite(period)) period = 0.0f;
   switch (mode) {
     case 1: return BLI_easing_elastic_ease_out(t, 0.0f, 1.0f, 1.0f, amplitude, period);
     case 2: return BLI_easing_elastic_ease_in_out(t, 0.0f, 1.0f, 1.0f, amplitude, period);

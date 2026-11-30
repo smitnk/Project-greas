@@ -10,11 +10,14 @@
 #include <cstring>
 #include <vector>
 
+#include "project_grease_handle_registry.h"
 #include "project_grease_lineart_lite.h"
 #include "project_grease_scene_lite.h"
 
 namespace {
-PGSceneLite *scene_from(jlong value) { return reinterpret_cast<PGSceneLite *>(static_cast<uintptr_t>(value)); }
+/* Handles are registry tokens, not pointers: a freed / reused / foreign token resolves to nullptr, and the
+ * returned lease keeps the scene alive for the call (a concurrent free waits for it). */
+pg_handles::Ref<PGSceneLite> scene_from(jlong value) { return pg_handles::Registry<PGSceneLite>::get(value); }
 
 jfloatArray to_java(JNIEnv *env, const std::vector<float> &v)
 {
@@ -27,13 +30,18 @@ jfloatArray to_java(JNIEnv *env, const std::vector<float> &v)
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteCreate(JNIEnv *, jobject)
 {
-  return static_cast<jlong>(reinterpret_cast<uintptr_t>(pg_lite_scene_create()));
+  PGSceneLite *scene = pg_lite_scene_create();
+  const jlong token = static_cast<jlong>(pg_handles::Registry<PGSceneLite>::add(scene));
+  if (scene && !token) pg_lite_scene_free(scene);
+  return token;
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteFree(JNIEnv *, jobject, jlong handle)
 {
-  pg_lite_scene_free(scene_from(handle));
+  // remove() first: a second free of the same token finds nothing and frees nothing
+  auto owned = pg_handles::Registry<PGSceneLite>::remove_and_wait(handle);
+  if (owned.get()) pg_lite_scene_free(owned.get());
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -45,7 +53,8 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteClear(JNIEnv 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteLoadObj(JNIEnv *env, jobject, jlong handle, jbyteArray text)
 {
-  PGSceneLite *scene = scene_from(handle);
+  auto scene_lease = scene_from(handle);
+  PGSceneLite *scene = scene_lease;
   if (!scene || !text) return 0;
   const jsize n = env->GetArrayLength(text);
   std::vector<char> bytes(static_cast<size_t>(n));
@@ -69,7 +78,8 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteStats(JNIEnv 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteSetCamera(JNIEnv *env, jobject, jlong handle, jfloatArray params)
 {
-  PGSceneLite *scene = scene_from(handle);
+  auto scene_lease = scene_from(handle);
+  PGSceneLite *scene = scene_lease;
   if (!scene || !params || env->GetArrayLength(params) < 18) return JNI_FALSE;
   float p[18];
   env->GetFloatArrayRegion(params, 0, 18, p);
@@ -97,7 +107,8 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteSetCamera(JNI
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteProjectEdges(JNIEnv *env, jobject, jlong handle)
 {
-  PGSceneLite *scene = scene_from(handle);
+  auto scene_lease = scene_from(handle);
+  PGSceneLite *scene = scene_lease;
   std::vector<float> out;
   if (!scene) return to_java(env, out);
   double vp[4][4], sx, sy;
@@ -131,7 +142,8 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteProjectEdges(
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteLineArt(JNIEnv *env, jobject, jlong handle, jint level_end)
 {
-  PGSceneLite *scene = scene_from(handle);
+  auto scene_lease = scene_from(handle);
+  PGSceneLite *scene = scene_lease;
   if (!scene) return nullptr;
   PGLineartSettings settings;
   pg_lineart_settings_default(&settings);
@@ -156,7 +168,8 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteLineArt(JNIEn
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteLineArtStrokes(JNIEnv *env, jobject, jlong handle, jint level_end)
 {
-  PGSceneLite *scene = scene_from(handle);
+  auto scene_lease = scene_from(handle);
+  PGSceneLite *scene = scene_lease;
   if (!scene) return nullptr;
   PGLineartSettings settings;
   pg_lineart_settings_default(&settings);
@@ -206,7 +219,8 @@ int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteLineArtStrokesEx(JNIEnv *env, jobject, jlong handle, jintArray ints, jfloatArray floats, jstring sourceVertexGroup)
 {
-  PGSceneLite *scene = scene_from(handle);
+  auto scene_lease = scene_from(handle);
+  PGSceneLite *scene = scene_lease;
   if (!scene || !ints || !floats || env->GetArrayLength(ints) < 15 || env->GetArrayLength(floats) < 12) return nullptr;
   jint iv[15];
   jfloat fv[12];
@@ -263,7 +277,8 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteLineArtStroke
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteSetObjectLineArt(JNIEnv *, jobject, jlong handle, jint index, jint usage, jint flags, jfloat crease, jint priority, jint collection)
 {
-  PGSceneLite *scene = scene_from(handle);
+  auto scene_lease = scene_from(handle);
+  PGSceneLite *scene = scene_lease;
   if (!scene || index < 0 || index >= scene->totobject || collection < -1 || collection >= scene->totcollection) return JNI_FALSE;
   PGObjectLite &ob = scene->objects[index];
   ob.line_art_usage = usage;
@@ -279,7 +294,8 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteSetObjectLine
 extern "C" JNIEXPORT jint JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteAddCollection(JNIEnv *env, jobject, jlong handle, jstring name, jint parent, jint usage, jint flags, jint mask, jint priority)
 {
-  PGSceneLite *scene = scene_from(handle);
+  auto scene_lease = scene_from(handle);
+  PGSceneLite *scene = scene_lease;
   if (!scene) return -1;
   const char *n = name ? env->GetStringUTFChars(name, nullptr) : nullptr;
   const int c = pg_lite_add_collection(scene, n ? n : "Collection", parent);
@@ -298,7 +314,8 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteAddCollection
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteSetMaterialLineArt(JNIEnv *, jobject, jlong handle, jint index, jint flags, jint maskBits, jint occlusion, jint priority, jboolean backfaceCulling)
 {
-  PGSceneLite *scene = scene_from(handle);
+  auto scene_lease = scene_from(handle);
+  PGSceneLite *scene = scene_lease;
   if (!scene || index < 0 || index >= scene->totmaterial) return JNI_FALSE;
   PGMaterialLite &m = scene->materials[index];
   m.lineart_flags = flags;
@@ -313,14 +330,18 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteSetMaterialLi
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSceneLiteNames(JNIEnv *env, jobject, jlong handle, jint kind)
 {
-  PGSceneLite *scene = scene_from(handle);
+  auto scene_lease = scene_from(handle);
+  PGSceneLite *scene = scene_lease;
+  if (kind < 0 || kind > 2) return nullptr;
   jclass string_class = env->FindClass("java/lang/String");
   if (!scene || !string_class) return nullptr;
   const int n = kind == 0 ? scene->totobject : (kind == 1 ? scene->totmaterial : scene->totcollection);
   jobjectArray result = env->NewObjectArray(n, string_class, nullptr);
+  env->DeleteLocalRef(string_class);
   for (int i = 0; result && i < n; i++) {
     const char *name = kind == 0 ? scene->objects[i].name : (kind == 1 ? scene->materials[i].name : scene->collections[i].name);
     jstring s = env->NewStringUTF(name);
+    if (!s || env->ExceptionCheck()) break;  // OOM: leave the pending exception for Kotlin
     env->SetObjectArrayElement(result, i, s);
     env->DeleteLocalRef(s);
   }

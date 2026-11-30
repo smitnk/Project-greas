@@ -447,6 +447,8 @@ int pg_gp_paste_ex(bGPdata *gpd, bGPDlayer *active, int cfra, int type, bool on_
       gpl = BLI_findstring(&gpd->layers, gps->runtime.tmp_layerinfo, offsetof(bGPDlayer, info));
       if (gpl == NULL) gpl = BKE_gpencil_layer_active_get(gpd);
       if (gpl == NULL) continue;
+      if (!BKE_gpencil_layer_is_editable(gpl)) continue; /* same rule as the active-layer paste above */
+      init_gpf = is_multiedit ? gpl->frames.first : gpl->actframe; /* belongs to the layer resolved for this stroke */
     }
     if (is_multiedit) {
       for (bGPDframe *gpf = init_gpf; gpf; gpf = gpf->next) {

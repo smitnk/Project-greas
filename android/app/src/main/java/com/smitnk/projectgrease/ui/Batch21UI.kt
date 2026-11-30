@@ -67,7 +67,7 @@ private class OverlayMap(private val w: Float, private val h: Float, controller:
  */
 @Composable
 fun CurveEditor(label: String, points: List<Pair<Float, Float>>, onChange: (List<Pair<Float, Float>>) -> Unit, tag: String = "curveEditor") {
-    var selected by remember { mutableIntStateOf(-1) }
+    var selected by remember(points) { mutableIntStateOf(-1) }
     var local by remember(points) { mutableStateOf(points) }
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
         Text(label, fontWeight = FontWeight.Bold, fontSize = 12.sp)
@@ -87,7 +87,7 @@ fun CurveEditor(label: String, points: List<Pair<Float, Float>>, onChange: (List
                         onDragEnd = { onChange(local) }
                     ) { change, _ ->
                         val i = selected
-                        if (i >= 0) {
+                        if (i in local.indices) {
                             val x = (change.position.x / size.width).coerceIn(0f, 1f)
                             val y = (1f - change.position.y / size.height).coerceIn(0f, 1f)
                             local = local.toMutableList().also { it[i] = x to y }
@@ -507,10 +507,11 @@ fun MaterialSlotsSection(controller: EditorController, redraw: () -> Unit) {
     var renameSlot by remember { mutableIntStateOf(-1) }
     var renameText by remember { mutableStateOf("") }
     fun changed(ok: Boolean) { if (ok) { tick++; redraw() } }
-    val count = remember(tick) { controller.materialCount() }
+    val activeNow = controller.materials.activeMaterial // a material switched / deleted elsewhere refreshes the rows too
+    val count = remember(tick, activeNow) { controller.materialCount() }
     Text("Material slots", Modifier.padding(horizontal = 20.dp, vertical = 8.dp), fontWeight = FontWeight.Bold)
     for (slot in 0 until count) {
-        val rec = remember(tick, slot) { controller.materialRecord(slot) }
+        val rec = remember(tick, slot, activeNow) { controller.materialRecord(slot) }
         if (rec != null) MaterialSlotRow(controller, slot, count, rec, tick, { changed(it) }) { renameSlot = slot; renameText = controller.materialName(slot) }
     }
     if (renameSlot >= 0) {

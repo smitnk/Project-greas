@@ -80,11 +80,11 @@ const char *arm_outline_vs =
     " float fac0=dot(view_vec,n0); float fac3=dot(view_vec,n3);\n"
     " if(abs(fac0)>1e-5&&abs(fac3)>1e-5){if(sign(fac0)==sign(fac3))return;}\n"
     " n0=(inverted==1)?-n0:n0; if(dot(n0,v13)>0.0001)return;\n"
-    " vec2 perp=normalize(ssPos[2]-ssPos[1]); vec2 edge_dir=vec2(-perp.y,perp.x);\n"
+    " vec2 perp=(ssPos[2]-ssPos[1])/max(length(ssPos[2]-ssPos[1]),1e-6); vec2 edge_dir=vec2(-perp.y,perp.x);\n"
     " vec2 hidden_point;\n"
     " if(vPos[0].z<vPos[3].z)hidden_point=(abs(fac0)>1e-5)?ssPos[0]:ssPos[3];\n"
     " else hidden_point=(abs(fac3)>1e-5)?ssPos[3]:ssPos[0];\n"
-    " vec2 hidden_dir=normalize(hidden_point-ssPos[1]);\n"
+    " vec2 hidden_dir=(hidden_point-ssPos[1])/max(length(hidden_point-ssPos[1]),1e-6);\n"
     " float fac=dot(-hidden_dir,edge_dir); edge_dir*=(fac<0.0)?-1.0:1.0;\n"
     " float side=1.0+(corner.y-0.5)*thickness;\n"
     " if(corner.x<0.5){gl_Position=pPos[1]; gl_Position.xy+=(edge_dir*side-perp)*sizeViewport.zw*2.0*gl_Position.w;}\n"
@@ -111,7 +111,7 @@ const char *arm_stick_vs =
     " colorFac=((flag&COL_WIRE)==0u)?(((flag&COL_BONE)!=0u)?1.0:2.0):0.0;\n"
     " vec4 v0=viewmat*vec4(boneStart,1.0); vec4 v1=viewmat*vec4(boneEnd,1.0);\n"
     " float clip_dist=(winmat[3][3]==0.0)?-1e-7:1e20;\n"
-    " vec3 bvec=v1.xyz-v0.xyz; vec3 clip_pt=v0.xyz+bvec*((v0.z-clip_dist)/-bvec.z);\n"
+    " vec3 bvec=v1.xyz-v0.xyz; vec3 clip_pt=v0.xyz+bvec*((v0.z-clip_dist)/-((bvec.z>=0.0)?max(bvec.z,1e-6):min(bvec.z,-1e-6)));\n"
     " if(v0.z>clip_dist)v0.xyz=clip_pt; else if(v1.z>clip_dist)v1.xyz=clip_pt;\n"
     " vec4 p0=winmat*v0; vec4 p1=winmat*v1; float h=(is_head)?p0.w:p1.w;\n"
     " vec2 x_screen_vec=normalize(proj(p1)-proj(p0)+1e-8); vec2 y_screen_vec=vec2(x_screen_vec.y,-x_screen_vec.x);\n"
@@ -132,7 +132,11 @@ struct ArmGL {
   GLuint solid_vbo = 0, outline_vbo = 0, stick_vbo = 0, box_solid_vbo = 0, box_outline_vbo = 0;
   int outline_verts = 0, stick_verts = 0;
 };
-ArmGL g_arm;
+/* GL names belong to one EGL context (each renderer / export has its own, no sharing): keep the bone
+ * programs and buffers per context so a second context neither reuses nor deletes another one's names. */
+std::map<EGLContext, ArmGL> g_arm_by_ctx;
+ArmGL &arm_gl() { return g_arm_by_ctx[eglGetCurrentContext()]; }
+#define g_arm (arm_gl())
 
 GLuint arm_link(const char *vsrc, const char *fsrc, std::initializer_list<const char *> attrs)
 {

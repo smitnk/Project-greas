@@ -504,7 +504,8 @@ static int build_shadow(const float *p, const FxCtx *c, PGFxPass *out)
   /* UV transform matrix. (loc, rot, scale) Sent to shader as 2x3 matrix. */
   unit_m4(uv_mat);
   translate_m4(uv_mat, rot_center[0], rot_center[1], 0.0f);
-  rescale_m4(uv_mat, (float[3]){1.0f / p[PG_FXP_SHADOW_SCALE_X], 1.0f / p[PG_FXP_SHADOW_SCALE_Y], 1.0f});
+  rescale_m4(uv_mat, (float[3]){1.0f / (p[PG_FXP_SHADOW_SCALE_X] != 0.0f ? p[PG_FXP_SHADOW_SCALE_X] : 1.0f),
+                                1.0f / (p[PG_FXP_SHADOW_SCALE_Y] != 0.0f ? p[PG_FXP_SHADOW_SCALE_Y] : 1.0f), 1.0f});
   translate_m4(uv_mat, -offset[0], -offset[1], 0.0f);
   rescale_m4(uv_mat, (float[3]){1.0f / ratio, 1.0f, 1.0f});
   rotate_m4(uv_mat, 'Z', rotation);
@@ -667,8 +668,19 @@ PGFxImage pg_fx_image_new(int width, int height)
   PGFxImage im;
   im.width = width;
   im.height = height;
+  im.color = NULL;
+  im.reveal = NULL;
+  if (width <= 0 || height <= 0) {
+    im.width = im.height = 0;
+    return im;
+  }
   im.color = (float *)calloc((size_t)width * (size_t)height * 4u, sizeof(float));
   im.reveal = (float *)calloc((size_t)width * (size_t)height * 4u, sizeof(float));
+  if (im.color == NULL || im.reveal == NULL) {
+    free(im.color);
+    free(im.reveal);
+    im.color = im.reveal = NULL;
+  }
   return im;
 }
 
@@ -1042,7 +1054,9 @@ static void copy_plane(float *dst, const float *src, size_t n)
 
 int pg_fx_run_cpu(const PGFxEntry *entries, int count, const PGFxView *view, PGFxImage *image)
 {
-  if (entries == NULL || view == NULL || image == NULL || image->color == NULL) {
+  if (entries == NULL || view == NULL || image == NULL || image->color == NULL ||
+      image->reveal == NULL || image->width <= 0 || image->height <= 0)
+  {
     return 0;
   }
   const size_t pixels = (size_t)image->width * (size_t)image->height;
@@ -1051,6 +1065,14 @@ int pg_fx_run_cpu(const PGFxEntry *entries, int count, const PGFxView *view, PGF
   PGFxImage bufs[3];
   for (int i = 0; i < 3; i++) {
     bufs[i] = pg_fx_image_new(image->width, image->height);
+  }
+  for (int i = 0; i < 3; i++) {
+    if (bufs[i].color == NULL || bufs[i].reveal == NULL) {
+      for (int j = 0; j < 3; j++) {
+        pg_fx_image_free(&bufs[j]);
+      }
+      return 0;
+    }
   }
   copy_plane(bufs[0].color, image->color, pixels);
   copy_plane(bufs[0].reveal, image->reveal, pixels);

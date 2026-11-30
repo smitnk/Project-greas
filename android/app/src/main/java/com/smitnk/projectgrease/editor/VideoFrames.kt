@@ -23,7 +23,8 @@ object VideoFrames {
     fun argbToYuv420(
         argb: IntArray, srcWidth: Int, w: Int, h: Int,
         yPlane: ByteArray, yRowStride: Int, yPixelStride: Int,
-        uPlane: ByteArray, vPlane: ByteArray, uvRowStride: Int, uvPixelStride: Int
+        uPlane: ByteArray, vPlane: ByteArray, uvRowStride: Int, uvPixelStride: Int,
+        vRowStride: Int = uvRowStride, vPixelStride: Int = uvPixelStride
     ) {
         for (row in 0 until h) {
             for (col in 0 until w) {
@@ -37,9 +38,9 @@ object VideoFrames {
                         val cc = argb[(row + dy) * srcWidth + col + dx]
                         rs += (cc shr 16) and 255; gs += (cc shr 8) and 255; bs += cc and 255
                     }
-                    val o = (row / 2) * uvRowStride + (col / 2) * uvPixelStride
-                    uPlane[o] = u(rs / 4, gs / 4, bs / 4).coerceIn(0, 255).toByte()
-                    vPlane[o] = v(rs / 4, gs / 4, bs / 4).coerceIn(0, 255).toByte()
+                    // U and V can have different strides (the encoder's planes[1] and planes[2])
+                    uPlane[(row / 2) * uvRowStride + (col / 2) * uvPixelStride] = u(rs / 4, gs / 4, bs / 4).coerceIn(0, 255).toByte()
+                    vPlane[(row / 2) * vRowStride + (col / 2) * vPixelStride] = v(rs / 4, gs / 4, bs / 4).coerceIn(0, 255).toByte()
                 }
             }
         }

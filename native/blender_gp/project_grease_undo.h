@@ -58,7 +58,14 @@ struct UndoStack {
   UndoStep *step_init = nullptr;
   const std::vector<const UndoType *> *types = nullptr; /* by poll order; the last is the fallback */
 
-  ~UndoStack() { clear(); delete step_init; }
+  ~UndoStack()
+  {
+    clear();
+    if (step_init) {
+      if (step_init->type && step_init->type->step_free) step_init->type->step_free(step_init);
+      delete step_init;
+    }
+  }
 
   int index_of(const UndoStep *us) const
   {
@@ -157,7 +164,11 @@ struct UndoStack {
     step_init = nullptr;
     if (us->name.empty()) us->name = name ? name : "";
     us->type = ut;
-    if (!ut->step_encode(C, us)) { delete us; return false; }
+    if (!ut->step_encode(C, us)) {
+      if (ut->step_free) ut->step_free(us); /* release what step_encode_init / a partial encode allocated */
+      delete us;
+      return false;
+    }
     for (UndoStep *s : steps) s->is_applied = false;
     us->is_applied = true;
     steps.push_back(us);

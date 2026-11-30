@@ -226,7 +226,7 @@ static void lineart_identify_mlooptri_feature_edges(void *__restrict userdata,
     if (ld->conf.use_crease) {
       bool do_crease = true;
       /* sharp_face == flat shaded polygon */
-      if (!ld->conf.force_crease && !e_feat_data->use_auto_smooth && me->tri_smooth[f1] &&
+      if (!ld->conf.force_crease && !e_feat_data->use_auto_smooth && me->tri_smooth && me->tri_smooth[f1] &&
           me->tri_smooth[f2])
       {
         do_crease = false;
@@ -1052,8 +1052,10 @@ static LineartData *lineart_create_render_buffer(const PGSceneLite *scene,
 
   ld->conf.overscan = lmd->overscan;
 
-  ld->conf.shift_x /= (1 + ld->conf.overscan);
-  ld->conf.shift_y /= (1 + ld->conf.overscan);
+  if (1 + ld->conf.overscan != 0.0f) { /* overscan == -1 would divide by zero (inf shift) */
+    ld->conf.shift_x /= (1 + ld->conf.overscan);
+    ld->conf.shift_y /= (1 + ld->conf.overscan);
+  }
 
   if (scene->light.present) {
     copy_v3db_v3fl(ld->conf.camera_pos_secondary, scene->light.matrix_world[3]);
@@ -1148,13 +1150,22 @@ static LineartData *lineart_create_render_buffer(const PGSceneLite *scene,
 //@@ MOD_lineart_compute_feature_lines
 /* The re-projection data of a computation stopped after occlusion (do_chains false). */
 static LineartData *pg_shadow_rb_pending = nullptr;
+/* Full teardown: keep_init does not BLI_spin_end the three per-run spinlocks (leaks a lock per run). */
+static void pg_lineart_destroy_full(LineartData *ld)
+{
+  lineart_destroy_render_data_keep_init(ld);
+  BLI_spin_end(&ld->lock_task);
+  BLI_spin_end(&ld->lock_cuts);
+  BLI_spin_end(&ld->render_data_pool.lock_mem);
+}
 /* The end of MOD_lineart_compute_feature_lines(): shadow data pool and the re-projection data. */
 static void pg_lineart_free_shadow(LineartCache *lc, LineartData *ld, LineartData *shadow_rb)
 {
   lineart_mem_destroy(&lc->shadow_data_pool);
+  BLI_spin_end(&lc->shadow_data_pool.lock_mem);
 
   if (ld->conf.shadow_enclose_shapes && shadow_rb) {
-    lineart_destroy_render_data_keep_init(shadow_rb);
+    pg_lineart_destroy_full(shadow_rb);
     MEM_freeN(shadow_rb);
   }
   pg_lineart_free_deferred_shadow();
@@ -1489,7 +1500,7 @@ static void lineart_gpencil_generate(LineartCache *cache,
             int sindex = 0, vindex;
             LISTBASE_FOREACH (LineartEdgeChainItem *, eci, &ec->chain) {
               vindex = int(eci->index);
-              if (vindex >= totvert) {
+              if (vindex < 0 || vindex >= totvert) {
                 break;
               }
               float use_weight = vg->weights[size_t(dindex) * size_t(totvert) + size_t(vindex)];
@@ -1582,6 +1593,7 @@ int pg_lineart_compute(const PGSceneLite *scene,
   pg_scene = scene;
   LineartData *ld = pg_lineart_compute_occlusion(scene, settings, &lc);
   if (!ld) {
+    pg_scene = nullptr; /* the caller owns scene; do not keep a dangling static */
     MOD_lineart_clear_cache(&lc);
     return -1;
   }
@@ -1628,9 +1640,10 @@ int pg_lineart_compute(const PGSceneLite *scene,
   }
   pg_lineart_free_shadow(lc, ld, pg_shadow_rb_pending);
   pg_shadow_rb_pending = nullptr;
-  lineart_destroy_render_data_keep_init(ld);
+  pg_lineart_destroy_full(ld);
   MEM_freeN(ld);
   MOD_lineart_clear_cache(&lc);
+  pg_scene = nullptr;
   *r_segments = out;
   return out ? n : -1;
 }
@@ -1660,6 +1673,7 @@ int pg_lineart_compute_strokes(const PGSceneLite *scene,
   pg_scene = scene;
   LineartData *ld = pg_lineart_compute_occlusion(scene, settings, &lc, true);
   if (!ld) {
+    pg_scene = nullptr;
     MOD_lineart_clear_cache(&lc);
     return -1;
   }
@@ -1683,9 +1697,10 @@ int pg_lineart_compute_strokes(const PGSceneLite *scene,
       settings->calculation_flags,
       r_strokes);
   const bool ok = r_strokes->strokes && r_strokes->world && r_strokes->image && r_strokes->weights;
-  lineart_destroy_render_data_keep_init(ld);
+  pg_lineart_destroy_full(ld);
   MEM_freeN(ld);
   MOD_lineart_clear_cache(&lc);
+  pg_scene = nullptr;
   if (!ok) {
     pg_lineart_free_strokes(r_strokes);
     return -1;

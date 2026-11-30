@@ -1115,6 +1115,9 @@ void pg_lineart_free_deferred_shadow(void)
 {
   if (pg_shadow_ld_deferred) {
     lineart_destroy_render_data_keep_init(pg_shadow_ld_deferred);
+    BLI_spin_end(&pg_shadow_ld_deferred->lock_task);
+    BLI_spin_end(&pg_shadow_ld_deferred->lock_cuts);
+    BLI_spin_end(&pg_shadow_ld_deferred->render_data_pool.lock_mem);
     MEM_freeN(pg_shadow_ld_deferred);
     pg_shadow_ld_deferred = NULL;
   }
@@ -1228,6 +1231,9 @@ bool pg_lineart_main_try_generate_shadow(const PGSceneLite *scene,
   if (!ld->geom.vertex_buffer_pointers.first) {
     /* No geometry loaded, return early. */
     lineart_destroy_render_data_keep_init(ld);
+    BLI_spin_end(&ld->lock_task);
+    BLI_spin_end(&ld->lock_cuts);
+    BLI_spin_end(&ld->render_data_pool.lock_mem);
     MEM_freeN(ld);
     return false;
   }

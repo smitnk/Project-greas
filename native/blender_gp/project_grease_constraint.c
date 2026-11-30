@@ -218,7 +218,7 @@ void BKE_constraints_clear_evalob(bConstraintOb *cob)
   }
 
   /* calculate delta of constraints evaluation */
-  invert_m4_m4(imat, cob->startmat);
+  invert_m4_m4_safe(imat, cob->startmat);
   /* XXX This would seem to be in wrong order. However, it does not work in 'right' order -
    *     would be nice to understand why premul is needed here instead of usual postmul?
    *     In any case, we **do not get a delta** here (e.g. startmat & matrix having same location,
@@ -234,7 +234,7 @@ void BKE_constraints_clear_evalob(bConstraintOb *cob)
         copy_m4_m4(cob->ob->object_to_world, cob->matrix);
 
         /* copy inverse of delta back to owner */
-        invert_m4_m4(cob->ob->constinv, delta);
+        invert_m4_m4_safe(cob->ob->constinv, delta);
       }
       break;
     }
@@ -245,7 +245,7 @@ void BKE_constraints_clear_evalob(bConstraintOb *cob)
         mul_m4_m4m4(cob->pchan->pose_mat, cob->ob->world_to_object, cob->matrix);
 
         /* copy inverse of delta back to owner */
-        invert_m4_m4(cob->pchan->constinv, delta);
+        invert_m4_m4_safe(cob->pchan->constinv, delta);
       }
       break;
     }
@@ -286,12 +286,12 @@ void BKE_constraint_mat_convertspace(Object *ob,
         if (to == CONSTRAINT_SPACE_CUSTOM) {
           /* World to custom. */
           BLI_assert(cob);
-          invert_m4_m4(imat, cob->space_obj_world_matrix);
+          invert_m4_m4_safe(imat, cob->space_obj_world_matrix);
           mul_m4_m4m4(mat, imat, mat);
         }
         else {
           /* World to pose. */
-          invert_m4_m4(imat, ob->object_to_world);
+          invert_m4_m4_safe(imat, ob->object_to_world);
           mul_m4_m4m4(mat, imat, mat);
 
           /* Use pose-space as stepping stone for other spaces. */
@@ -328,7 +328,7 @@ void BKE_constraint_mat_convertspace(Object *ob,
         /* pose to local with parent */
         else if (to == CONSTRAINT_SPACE_PARLOCAL) {
           if (pchan->bone) {
-            invert_m4_m4(imat, pchan->bone->arm_mat);
+            invert_m4_m4_safe(imat, pchan->bone->arm_mat);
             mul_m4_m4m4(mat, imat, mat);
           }
         }
@@ -352,12 +352,12 @@ void BKE_constraint_mat_convertspace(Object *ob,
             copy_m4_m4(diff_mat, pchan->bone->arm_mat);
 
             if (cob && cob->pchan && cob->pchan->bone) {
-              invert_m4_m4(imat, cob->pchan->bone->arm_mat);
+              invert_m4_m4_safe(imat, cob->pchan->bone->arm_mat);
               mul_m4_m4m4(diff_mat, imat, diff_mat);
             }
 
             zero_v3(diff_mat[3]);
-            invert_m4_m4(imat, diff_mat);
+            invert_m4_m4_safe(imat, diff_mat);
             mul_m4_series(mat, diff_mat, mat, imat);
           }
         }
@@ -384,12 +384,12 @@ void BKE_constraint_mat_convertspace(Object *ob,
           copy_m4_m4(diff_mat, pchan->bone->arm_mat);
 
           if (cob && cob->pchan && cob->pchan->bone) {
-            invert_m4_m4(imat, cob->pchan->bone->arm_mat);
+            invert_m4_m4_safe(imat, cob->pchan->bone->arm_mat);
             mul_m4_m4m4(diff_mat, imat, diff_mat);
           }
 
           zero_v3(diff_mat[3]);
-          invert_m4_m4(imat, diff_mat);
+          invert_m4_m4_safe(imat, diff_mat);
           mul_m4_series(mat, imat, mat, diff_mat);
         }
 
@@ -844,7 +844,7 @@ static void childof_evaluate(bConstraint *con, bConstraintOb *cob, ListBase *tar
 
   /* If requested, compute the inverse matrix from the computed parent matrix. */
   if (data->flag & CHILDOF_SET_INVERSE) {
-    invert_m4_m4(data->invmat, parmat);
+    invert_m4_m4_safe(data->invmat, parmat);
     if (cob->pchan != NULL) {
       mul_m4_series(data->invmat, data->invmat, cob->ob->object_to_world);
     }

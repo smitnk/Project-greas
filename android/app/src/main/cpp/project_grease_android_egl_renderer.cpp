@@ -116,10 +116,11 @@ struct Renderer {
 };
 
 /* Handles are registry tokens, never pointers: a freed, reused or foreign token resolves to nullptr. */
-Renderer *from_handle(jlong value)
+pg_handles::Ref<Renderer> from_handle(jlong value)
 {
-  Renderer *renderer = pg_handles::Registry<Renderer>::get(value);
-  if (renderer) project_grease_android_present_config_bind(renderer->present_cfg);
+  // the lease keeps the Renderer alive while the call runs (a concurrent destroy waits for it)
+  pg_handles::Ref<Renderer> renderer = pg_handles::Registry<Renderer>::get(value);
+  if (renderer.get()) project_grease_android_present_config_bind(renderer->present_cfg);
   return renderer;
 }
 
@@ -190,8 +191,9 @@ bool initialize_egl(Renderer &renderer)
     return false;
   }
 
+  // EGL_DEFAULT_DISPLAY is process-wide: it stays initialized (never eglTerminate'd per renderer), since
+  // terminating it would destroy every other renderer's / export's context and surface.
   if (eglBindAPI(EGL_OPENGL_ES_API) != EGL_TRUE) {
-    eglTerminate(renderer.display);
     renderer.display = EGL_NO_DISPLAY;
     return false;
   }
@@ -207,7 +209,6 @@ bool initialize_egl(Renderer &renderer)
   }
 
   if (!choose_config(renderer, config, false) || !create_context(renderer, config, 2)) {
-    eglTerminate(renderer.display);
     renderer.display = EGL_NO_DISPLAY;
     return false;
   }
@@ -222,7 +223,8 @@ void disconnect_blender_gp(Renderer &renderer)
     return;
   }
 
-  pg_handles::Registry<ProjectGreaseGPHandle>::remove(renderer.gp_token);
+  // JNI calls still holding a lease on the token finish before the handle is freed
+  pg_handles::Registry<ProjectGreaseGPHandle>::remove_and_wait(renderer.gp_token);
   project_grease_gp_destroy(renderer.gp_handle);
 
   renderer.gp_handle = nullptr;
@@ -381,7 +383,11 @@ bool recover_context(Renderer &r)
     }
     r.surface = eglCreateWindowSurface(r.display, config, r.window, nullptr);
     if (r.surface == EGL_NO_SURFACE) return false; // attach again (nativeAttachSurface) later
-    if (eglMakeCurrent(r.display, r.surface, r.surface, r.context) != EGL_TRUE) return false;
+    if (eglMakeCurrent(r.display, r.surface, r.surface, r.context) != EGL_TRUE) {
+      eglDestroySurface(r.display, r.surface);  // not current and unusable: do not keep a stale surface
+      r.surface = EGL_NO_SURFACE;
+      return false;
+    }
     if (r.gp_connected) project_grease_gp_context_reset(r.gp_handle);
     r.gl_stale = false;
     eglQuerySurface(r.display, r.surface, EGL_WIDTH, &r.width);
@@ -401,7 +407,7 @@ void destroy_renderer(Renderer &renderer)
       renderer.context = EGL_NO_CONTEXT;
     }
 
-    eglTerminate(renderer.display);
+    // the shared default display is intentionally left initialized (see initialize_egl)
     renderer.display = EGL_NO_DISPLAY;
   }
 }
@@ -425,13 +431,17 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeDestroyEglRenderer(
     JNIEnv *, jobject, jlong handle)
 {
   Renderer *renderer = nullptr;
+  pg_handles::Ref<Renderer> owned;
   {
     // no new fill compute from now on; wait for the one in flight (it stores into this Renderer)
     std::unique_lock<std::mutex> lock(g_fill_mutex);
-    renderer = pg_handles::Registry<Renderer>::remove(handle);
+    owned = pg_handles::Registry<Renderer>::remove(handle);
+    renderer = owned;
     if (!renderer) return; // unknown / already destroyed handle
     g_fill_cv.wait(lock, [&] { return renderer->fill_computing == 0; });
   }
+  // JNI calls that fetched the Renderer before the token was removed finish first (outside the fill lock)
+  pg_handles::Registry<Renderer>::wait_unused(owned);
   project_grease_android_present_config_bind(renderer->present_cfg);
   destroy_renderer(*renderer);
   project_grease_gp_fill_job_free(renderer->fill_job); // an uncommitted job was leaked here
@@ -443,7 +453,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeResetDocumentEgl(
     JNIEnv *, jobject, jlong handle)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || !renderer->gp_connected ||
       renderer->display == EGL_NO_DISPLAY || renderer->surface == EGL_NO_SURFACE ||
       renderer->context == EGL_NO_CONTEXT) return JNI_FALSE;
@@ -457,7 +468,8 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeGetGpHandle(
     JNIEnv *, jobject, jlong handle)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || !renderer->gp_connected) return 0;
   return renderer->gp_token;
 }
@@ -466,7 +478,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeAttachSurface(
     JNIEnv *env, jobject, jlong handle, jobject surface)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || !surface) {
     return JNI_FALSE;
   }
@@ -490,7 +503,8 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeDetachSurface(
     JNIEnv *, jobject, jlong handle)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (renderer) {
     detach_surface_keep_document(*renderer);
   }
@@ -571,7 +585,8 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeRenderEgl(
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeRecoverContext(JNIEnv *, jobject, jlong handle)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer) return JNI_FALSE;
   return recover_context(*renderer) ? JNI_TRUE : JNI_FALSE;
 }
@@ -581,7 +596,8 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeRecoverContext(JNIEnv 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeContextEpoch(JNIEnv *, jobject, jlong handle)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   return renderer ? renderer->context_epoch : 0;
 }
 
@@ -589,7 +605,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSetPreviewStrokeEglRenderer(
     JNIEnv *env, jobject, jlong handle, jfloatArray packed, jfloat thickness)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || !packed) return JNI_FALSE;
   const jsize length = env->GetArrayLength(packed);
   if (length <= 0 || (length % 3) != 0) {
@@ -612,7 +629,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSetCanvasSize(
     JNIEnv *, jobject, jlong handle, jint width, jint height)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || width <= 0 || height <= 0) return JNI_FALSE;
   project_grease_android_present_set_canvas_size(width, height);
   return JNI_TRUE;
@@ -622,7 +640,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSetViewTransform(
     JNIEnv *, jobject, jlong handle, jfloat zoom, jfloat pan_x, jfloat pan_y)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer) return JNI_FALSE;
   if (renderer->display == EGL_NO_DISPLAY || renderer->surface == EGL_NO_SURFACE) {
     return JNI_FALSE;
@@ -666,7 +685,8 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativePickColorEglRenderer(
     JNIEnv *, jobject, jlong handle, jint x, jint y)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || !renderer->gp_connected ||
       renderer->display == EGL_NO_DISPLAY ||
       renderer->surface == EGL_NO_SURFACE ||
@@ -702,7 +722,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSetStrokeColorEglRenderer(
     JNIEnv *, jobject, jlong handle, jfloat r, jfloat g, jfloat b, jfloat a)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer) return JNI_FALSE;
   if (renderer->display == EGL_NO_DISPLAY || renderer->surface == EGL_NO_SURFACE) {
     return JNI_FALSE;
@@ -718,7 +739,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeClearPreviewStrokeEglRenderer(
     JNIEnv *, jobject, jlong handle)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer) return JNI_FALSE;
   renderer->preview_points.clear();
   return JNI_TRUE;
@@ -804,7 +826,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeFillAtEglRenderer(
     JNIEnv *, jobject, jlong handle, jint seed_x, jint seed_y, jint material_index, jfloat thickness)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   FillCapture cap;
   if (!fill_capture(renderer, seed_x, seed_y, cap)) return JNI_FALSE;
   fill_downsample(cap);
@@ -821,7 +844,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeFillCaptureEglRenderer(
     JNIEnv *, jobject, jlong handle, jint seed_x, jint seed_y)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer) return JNI_FALSE;
   auto cap = std::make_unique<FillCapture>();
   if (!fill_capture(renderer, seed_x, seed_y, *cap)) return JNI_FALSE;
@@ -835,18 +859,32 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeFillComputeEglRenderer(JNIEnv *, jobject, jlong handle)
 {
   Renderer *renderer = nullptr;
+  pg_handles::Ref<Renderer> lease;  // keeps the Renderer alive; the worker must not bind present_cfg
   std::unique_ptr<FillCapture> cap;
   int leak = 0, dilate = 0;
   {
     std::lock_guard<std::mutex> lock(g_fill_mutex);
     // a destroyed (or never created) renderer is not dereferenced; looked up under the lock destroy holds
-    renderer = from_handle(handle);
+    lease = pg_handles::Registry<Renderer>::get(handle);
+    renderer = lease;
     if (!renderer) return JNI_FALSE;
     cap = std::move(renderer->fill_capture);
     leak = renderer->fill_leak; dilate = renderer->fill_dilate;
     if (!cap) return JNI_FALSE;
     renderer->fill_computing++;
   }
+  // RAII: fill_computing is released and destroy notified even if the compute throws (bad_alloc)
+  struct ComputingGuard {
+    Renderer *r;
+    ~ComputingGuard()
+    {
+      {
+        std::lock_guard<std::mutex> lock(g_fill_mutex);
+        r->fill_computing--;
+      }
+      g_fill_cv.notify_all();
+    }
+  } computing_guard{renderer};
   // Runs on the worker WITHOUT reading the document or the gp handle: everything comes from the
   // capture's snapshot, so UI-thread edits / undo meanwhile cannot race with it.
   fill_downsample(*cap);
@@ -856,9 +894,7 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeFillComputeEglRenderer
     std::lock_guard<std::mutex> lock(g_fill_mutex);
     project_grease_gp_fill_job_free(renderer->fill_job);
     renderer->fill_job = job;
-    renderer->fill_computing--;
   }
-  g_fill_cv.notify_all();
   return job ? JNI_TRUE : JNI_FALSE;
 }
 /* Drops a pending capture and an uncommitted job (a fill the app decided not to commit). Capture is also
@@ -868,7 +904,8 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeFillDiscardEglRenderer(JNIEnv *, jobject, jlong handle)
 {
   std::lock_guard<std::mutex> lock(g_fill_mutex);
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer) return;
   renderer->fill_capture.reset();
   project_grease_gp_fill_job_free(renderer->fill_job);
@@ -879,7 +916,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeFillCommitEglRenderer(
     JNIEnv *, jobject, jlong handle, jint material_index, jfloat thickness)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || !renderer->gp_connected) return JNI_FALSE;
   PGFillJob *job;
   {
@@ -894,7 +932,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeCancelStrokeEglRenderer(
     JNIEnv *, jobject, jlong handle)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || !renderer->gp_connected) return JNI_FALSE;
   return project_grease_gp_cancel_stroke(renderer->gp_handle) ? JNI_TRUE : JNI_FALSE;
 }
@@ -903,7 +942,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeEglReady(
     JNIEnv *, jobject, jlong handle)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   return renderer &&
                  renderer->display != EGL_NO_DISPLAY &&
                  renderer->context != EGL_NO_CONTEXT
@@ -917,7 +957,8 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeTrimMemoryEglRenderer(
     JNIEnv *, jobject, jlong handle, jboolean all)
 {
-  Renderer *r = from_handle(handle);
+  auto r_lease = from_handle(handle);
+  Renderer *r = r_lease;
   if (!r || r->display == EGL_NO_DISPLAY || r->context == EGL_NO_CONTEXT) return 0;
   const bool was_current = eglGetCurrentContext() == r->context;
   if (!was_current && eglMakeCurrent(r->display, r->surface, r->surface, r->context) != EGL_TRUE &&
@@ -935,7 +976,8 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeGlesVersion(
     JNIEnv *, jobject, jlong handle)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   return renderer ? renderer->gles_version : 0;
 }
 
@@ -943,7 +985,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeBlenderGpConnected(
     JNIEnv *, jobject, jlong handle)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   return renderer && renderer->gp_connected ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -953,8 +996,10 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSetFillOptionsEglRenderer(
     JNIEnv *, jobject, jlong handle, jint leak, jint dilate, jint draw_mode)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer) return JNI_FALSE;
+  std::lock_guard<std::mutex> fill_lock(g_fill_mutex);  // the fill worker reads leak / dilate under this lock
   renderer->fill_leak = std::max(0, std::min(100, static_cast<int>(leak)));
   renderer->fill_dilate = std::max(-40, std::min(40, static_cast<int>(dilate)));
   renderer->fill_draw_mode = std::max(0, std::min(2, static_cast<int>(draw_mode)));
@@ -967,7 +1012,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSetFillPrecisionEglRenderer(
     JNIEnv *, jobject, jlong handle, jfloat factor, jboolean collide)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer) return JNI_FALSE;
   const float f = std::isfinite(factor) ? static_cast<float>(factor) : 1.0f;
   renderer->fill_factor = std::max(0.05f, std::min(8.0f, f));
@@ -982,14 +1028,15 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSetReferenceImageEglRenderer(
     JNIEnv *env, jobject, jlong handle, jintArray argb, jint width, jint height)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || renderer->display == EGL_NO_DISPLAY || renderer->surface == EGL_NO_SURFACE ||
       renderer->context == EGL_NO_CONTEXT) return JNI_FALSE;
   if (eglMakeCurrent(renderer->display, renderer->surface, renderer->surface, renderer->context) != EGL_TRUE)
     return JNI_FALSE;
   if (!argb || width <= 0 || height <= 0) return project_grease_android_present_set_reference(nullptr, 0, 0) ? JNI_TRUE : JNI_FALSE;
   const jsize n = env->GetArrayLength(argb);
-  if (n < width * height) return JNI_FALSE;
+  if (static_cast<int64_t>(n) < static_cast<int64_t>(width) * static_cast<int64_t>(height)) return JNI_FALSE;
   std::vector<jint> px(static_cast<size_t>(n));
   env->GetIntArrayRegion(argb, 0, n, px.data());
   std::vector<unsigned char> rgba(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
@@ -1005,10 +1052,18 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSelectReferenceSlot(
     JNIEnv *, jobject, jlong handle, jint slot, jint count)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer) return;
-  if (renderer->display != EGL_NO_DISPLAY && renderer->surface != EGL_NO_SURFACE && renderer->context != EGL_NO_CONTEXT)
-    eglMakeCurrent(renderer->display, renderer->surface, renderer->surface, renderer->context);
+  // The presenter deletes the textures of dropped slots: that needs this renderer's context current,
+  // otherwise the deletes silently do nothing and the textures leak. Without one, leave the slots alone.
+  if (renderer->display == EGL_NO_DISPLAY || renderer->context == EGL_NO_CONTEXT) return;
+  bool current = eglGetCurrentContext() == renderer->context;
+  if (!current && renderer->surface != EGL_NO_SURFACE)
+    current = eglMakeCurrent(renderer->display, renderer->surface, renderer->surface, renderer->context) == EGL_TRUE;
+  if (!current)
+    current = eglMakeCurrent(renderer->display, EGL_NO_SURFACE, EGL_NO_SURFACE, renderer->context) == EGL_TRUE;
+  if (!current) return;
   project_grease_android_present_select_reference(slot, count);
 }
 
@@ -1030,7 +1085,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSetMaterialTextureEglRenderer(
     JNIEnv *env, jobject, jlong handle, jint slot, jboolean fill, jintArray argb, jint width, jint height)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || renderer->display == EGL_NO_DISPLAY || renderer->surface == EGL_NO_SURFACE ||
       renderer->context == EGL_NO_CONTEXT) return JNI_FALSE;
   if (eglMakeCurrent(renderer->display, renderer->surface, renderer->surface, renderer->context) != EGL_TRUE)
@@ -1039,7 +1095,7 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSetMaterialTextureEglR
     return project_grease_android_present_set_material_texture(slot, fill ? 1 : 0, nullptr, 0, 0) ? JNI_TRUE : JNI_FALSE;
   }
   const jsize n = env->GetArrayLength(argb);
-  if (n < width * height) return JNI_FALSE;
+  if (static_cast<int64_t>(n) < static_cast<int64_t>(width) * static_cast<int64_t>(height)) return JNI_FALSE;
   std::vector<jint> px(static_cast<size_t>(n));
   env->GetIntArrayRegion(argb, 0, n, px.data());
   std::vector<unsigned char> rgba(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
@@ -1058,7 +1114,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSetFillExtendEglRenderer(
     JNIEnv *, jobject, jlong handle, jfloat factor)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer) return JNI_FALSE;
   renderer->fill_extend = std::isfinite(factor) ? std::max(0.0f, std::min(10.0f, static_cast<float>(factor))) : 0.0f;
   return JNI_TRUE;
@@ -1069,7 +1126,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSetFillModesEglRenderer(
     JNIEnv *, jobject, jlong handle, jint extend_mode, jint layer_mode)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer) return JNI_FALSE;
   renderer->fill_extend_mode = extend_mode == 1 ? 1 : 0;
   renderer->fill_layer_mode = std::max(0, std::min(5, static_cast<int>(layer_mode)));
@@ -1094,7 +1152,8 @@ extern "C" JNIEXPORT jintArray JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeRenderCanvasPixelsEglRenderer(
     JNIEnv *env, jobject, jlong handle, jint width, jint height, jboolean transparent)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || !renderer->gp_connected || width <= 0 || height <= 0 ||
       renderer->display == EGL_NO_DISPLAY || renderer->surface == EGL_NO_SURFACE ||
       renderer->context == EGL_NO_CONTEXT) {
@@ -1188,11 +1247,12 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeToolSamples(
     JNIEnv *env, jobject, jlong handle, jint tool, jfloatArray samples, jint count, jint phase)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || !renderer->gp_connected || count < 0) return 0;
   const jsize length = samples ? env->GetArrayLength(samples) : 0;
+  if (static_cast<int64_t>(count) * 4 > static_cast<int64_t>(length)) return 0;
   const jsize sample_floats = static_cast<jsize>(count) * 4;
-  if (length < sample_floats) return 0;
   std::vector<float> data(static_cast<size_t>(length));
   if (length > 0) env->GetFloatArrayRegion(samples, 0, length, data.data());
   const float *params = length > sample_floats ? data.data() + sample_floats : nullptr;
@@ -1266,7 +1326,8 @@ Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeSetOverlayUnselected(J
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_smitnk_projectgrease_nativebridge_GPNative_nativeRendererInfo(JNIEnv *env, jobject, jlong handle)
 {
-  Renderer *renderer = from_handle(handle);
+  auto renderer_lease = from_handle(handle);
+  Renderer *renderer = renderer_lease;
   if (!renderer || renderer->display == EGL_NO_DISPLAY || renderer->context == EGL_NO_CONTEXT) return env->NewStringUTF("no renderer");
   if (renderer->surface != EGL_NO_SURFACE) eglMakeCurrent(renderer->display, renderer->surface, renderer->surface, renderer->context);
   return env->NewStringUTF(project_grease_android_present_renderer_info());

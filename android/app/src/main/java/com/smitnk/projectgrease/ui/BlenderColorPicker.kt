@@ -20,6 +20,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -41,15 +42,24 @@ import com.smitnk.projectgrease.editor.ColorMath
  */
 @Composable
 fun BlenderColorPicker(argb: Int, onColor: (Int) -> Unit, modifier: Modifier = Modifier) {
-    val start = remember(argb) { ColorMath.argbToHsva(argb) }
-    var h by remember(argb) { mutableStateOf(start.h) }
-    var s by remember(argb) { mutableStateOf(start.s) }
-    var v by remember(argb) { mutableStateOf(start.v) }
-    var hex by remember(argb) { mutableStateOf(ColorMath.toHex(argb)) }
+    val start = ColorMath.argbToHsva(argb)
+    var h by remember { mutableStateOf(start.h) }
+    var s by remember { mutableStateOf(start.s) }
+    var v by remember { mutableStateOf(start.v) }
+    var hex by remember { mutableStateOf(ColorMath.toHex(argb)) }
+    // The colour this picker reported last. Hue / saturation / value are re-derived from the incoming
+    // colour only when it is a different one (another palette entry, project switch): re-deriving from
+    // our own report lost the hue at black / white and overwrote a half-typed hex such as "#abc".
+    var lastEmitted by remember { mutableIntStateOf(argb and 0xFFFFFF) }
+    if ((argb and 0xFFFFFF) != lastEmitted) {
+        lastEmitted = argb and 0xFFFFFF
+        h = start.h; s = start.s; v = start.v; hex = ColorMath.toHex(argb)
+    }
 
     fun emit() {
         val c = ColorMath.hsvaToArgb(ColorMath.Hsva(h, s, v, 1f))
         hex = ColorMath.toHex(c)
+        lastEmitted = c and 0xFFFFFF
         onColor(c)
     }
     val hueColor = Color(ColorMath.hsvaToArgb(ColorMath.Hsva(h, 1f, 1f, 1f)))
@@ -118,6 +128,7 @@ fun BlenderColorPicker(argb: Int, onColor: (Int) -> Unit, modifier: Modifier = M
                     ColorMath.parseHex(text)?.let {
                         val hsva = ColorMath.argbToHsva(it)
                         h = hsva.h; s = hsva.s; v = hsva.v
+                        lastEmitted = it and 0xFFFFFF
                         onColor(it)
                     }
                 },

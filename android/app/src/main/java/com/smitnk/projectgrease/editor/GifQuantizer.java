@@ -90,7 +90,8 @@ public final class GifQuantizer {
     private static int sortAndSplit(int[] colors, int[] counts, int start, int end, int ch) {
         long[] keys = new long[end - start];
         for (int i = start; i < end; i++) {
-            keys[i - start] = ((long) channel(colors[i], ch) << 56) | ((long) colors[i] << 32) | (counts[i] & 0xFFFFFFFFL);
+            // channel ^ 0x80: bit 7 would otherwise be the sign bit and sort 128..255 before 0..127
+            keys[i - start] = ((long) (channel(colors[i], ch) ^ 0x80) << 56) | (((long) colors[i] & 0xFFFFFFL) << 32) | (counts[i] & 0xFFFFFFFFL);
         }
         Arrays.sort(keys);
         long total = 0;

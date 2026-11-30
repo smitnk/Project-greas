@@ -148,7 +148,8 @@ fun AudioEditor(controller: EditorController, m: MediaImport, onClose: () -> Uni
                                 if (!moved && kotlin.math.hypot(dx, dy) < viewConfiguration.touchSlop) continue
                                 moved = true; c.consume()
                                 val df = (dx / frameW).toInt()
-                                val msPerFrame = 1000L / fps
+                                // a clip shorter than one frame must not invert the coerceIn bounds below
+                                val msPerFrame = minOf(1000L / fps, (startEndMs - startTrimMs).coerceAtLeast(1L))
                                 when (mode) {
                                     0 -> { scrollPx = (scrollPx - d.x).coerceAtLeast(0f) }
                                     4 -> { controller.selectFrame(frameAt(c.position.x).coerceAtLeast(1)) }
@@ -158,13 +159,13 @@ fun AudioEditor(controller: EditorController, m: MediaImport, onClose: () -> Uni
                                         if (!controller.audioTrackLocked(tr)) hit.track = tr
                                     }
                                     2 -> if (!controller.audioTrackLocked(startTrack)) { // left handle: the clip's start and the file offset move together
-                                        val newTrim = (startTrimMs + df * msPerFrame).coerceIn(0L, startEndMs - msPerFrame)
+                                        val newTrim = (startTrimMs + df * msPerFrame).coerceIn(0L, maxOf(0L, startEndMs - msPerFrame))
                                         val realDf = ((newTrim - startTrimMs) / msPerFrame).toInt()
                                         if (startFrame + realDf >= 1) { hit!!.trimStartMs = newTrim; hit.trimEndMs = startEndMs; hit.start = startFrame + realDf }
                                     }
                                     3 -> if (!controller.audioTrackLocked(startTrack)) {
                                         val max = if (hit!!.durationMs > 0) hit.durationMs else Long.MAX_VALUE
-                                        hit.trimEndMs = (startEndMs + df * msPerFrame).coerceIn(startTrimMs + msPerFrame, max)
+                                        hit.trimEndMs = (startEndMs + df * msPerFrame).coerceIn(startTrimMs + msPerFrame, maxOf(max, startTrimMs + msPerFrame))
                                     }
                                 }
                                 tick++

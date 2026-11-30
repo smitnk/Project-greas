@@ -9,8 +9,12 @@ import java.io.File
 object CrashLog {
     private fun file(context: Context) = File(context.filesDir, "last_crash.txt")
 
+    private val installed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Idempotent: a second call (activity recreated) must not chain the handler onto itself or re-register the native one. */
     fun install(context: Context) {
         val app = context.applicationContext
+        if (!installed.compareAndSet(false, true)) { if (logFile == null) logFile = File(app.filesDir, "activity_log.txt"); return }
         logFile = File(app.filesDir, "activity_log.txt")
         event("---- app start: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}")
         // native (C/C++) crashes land in the same file
@@ -97,7 +101,10 @@ object CrashLog {
     private var passGlErrors = 0
     private val glInPass = Regex("""(\d+) in passes \(last (0x[0-9a-fA-F]+) at pass ([^)]*)\)""")
     private val slowMs = Regex("""\] (\d+) ms|ok=\w+ (\d+) ms""")
-    internal fun detectBug(what: String): String? {
+    private val detectLock = Any()
+    /** Locked: the GL-error counters below are written from whichever thread logs (render, export worker, main). */
+    internal fun detectBug(what: String): String? = synchronized(detectLock) { detectBugLocked(what) }
+    private fun detectBugLocked(what: String): String? {
         if (what.startsWith("BUG")) return null
         glInPass.find(what)?.let { m ->
             val n = m.groupValues[1].toInt()
@@ -133,8 +140,8 @@ object CrashLog {
 
     fun read(context: Context): String? {
         val parts = listOfNotNull(
-            file(context).takeIf { it.isFile }?.readText(),
-            freezeFile(context).takeIf { it.isFile }?.readText(),
+            file(context).takeIf { it.isFile }?.let { runCatching { it.readText() }.getOrNull() },
+            freezeFile(context).takeIf { it.isFile }?.let { runCatching { it.readText() }.getOrNull() },
             synchronized(bugs) { bugs.isNotEmpty() }.takeIf { it }?.let { bugSummary() },
             synchronized(slow) { slow.takeIf { it.isNotEmpty() }?.joinToString("\n", "Slow steps this session:\n") })
         return parts.takeIf { it.isNotEmpty() }?.joinToString("\n\n")

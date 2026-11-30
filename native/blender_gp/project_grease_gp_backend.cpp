@@ -818,6 +818,7 @@ static float *arm_external_value(const ExtTarget &t, const char *path, bool *r_b
                                  float *r_max, bool *r_int, short **r_flag)
 {
   *r_flag = nullptr;
+  *r_bool = *r_int = false; // ext_get/ext_set read these even when an early return follows
   if (!t.gpd || std::strncmp(path, "layers[\"", 8) != 0) return nullptr;
   const char *p = path + 8;
   std::string name;
@@ -1296,11 +1297,7 @@ void Backend::shutdown()
         for (bGPDstroke *stroke = static_cast<bGPDstroke *>(frame->strokes.first);
              stroke != nullptr;) {
           bGPDstroke *next_stroke = stroke->next;
-          MEM_SAFE_FREE(stroke->points);
-          MEM_SAFE_FREE(stroke->triangles);
-          MEM_SAFE_FREE(stroke->dvert);
-          MEM_SAFE_FREE(stroke->editcurve);
-          MEM_freeN(stroke);
+          BKE_gpencil_free_stroke(stroke); /* also frees dvert[].dw and editcurve->curve_points */
           stroke = next_stroke;
         }
         MEM_freeN(frame);
@@ -1401,11 +1398,7 @@ bool Backend::reset_document()
         for (bGPDstroke *stroke = static_cast<bGPDstroke *>(frame->strokes.first);
              stroke;) {
           bGPDstroke *next_stroke = stroke->next;
-          MEM_SAFE_FREE(stroke->points);
-          MEM_SAFE_FREE(stroke->triangles);
-          MEM_SAFE_FREE(stroke->dvert);
-          MEM_SAFE_FREE(stroke->editcurve);
-          MEM_freeN(stroke);
+          BKE_gpencil_free_stroke(stroke); /* also frees dvert[].dw and editcurve->curve_points */
           stroke = next_stroke;
         }
         MEM_freeN(frame);
@@ -1867,6 +1860,7 @@ bool Backend::delete_layer(int index)
     keep_drawing_fx(index);
   }
   impl_->stack_revision = next_revision();
+  editing_ctx_changing(impl_); // revert warp points / discard open stroke before the layer is freed
   BKE_gpencil_layer_delete(impl_->gpd, layer);
   sync_active_layer(impl_); /* the flag, not "the first layer": the active layer stays when another one is deleted */
   set_frame(impl_, impl_->layer ? impl_->layer->actframe : nullptr);
@@ -1937,6 +1931,7 @@ bool Backend::select_frame(int frame_number) {
       if (frame != impl_->frame) editing_ctx_changing(impl_);
       impl_->frame = frame;
       impl_->cfra = frame_number;
+      impl_->layer->actframe = frame;
       arm_frame_changed(impl_);
       impl_->stroke = nullptr;
       impl_->frame_created = true;
@@ -2175,6 +2170,7 @@ bool Backend::delete_frame(int frame_number)
   }
   // BKE_gpencil_layer_frame_delete() returns whether strokes were freed, not whether the frame
   // went away: an empty keyframe is deleted too, so its result is not a failure.
+  editing_ctx_changing(impl_); // before the frame (and its strokes) can be freed
   BKE_gpencil_layer_frame_delete(impl_->layer, target);
   set_frame(impl_, static_cast<bGPDframe *>(impl_->layer->frames.first));
   impl_->layer->actframe = impl_->frame;
@@ -2672,6 +2668,10 @@ bool Backend::select_all(int mode)
         stroke->points[i].flag |= GP_SPOINT_SELECT;
       }
     }
+    if (mode == 2 && stroke->totpoints > 0) {
+      // inverting the stroke flag and the point flags independently desyncs partly selected strokes
+      BKE_gpencil_stroke_sync_selection(impl_->gpd, stroke);
+    }
   }
 
   BKE_gpencil_batch_cache_dirty_tag(impl_->gpd);
@@ -2758,6 +2758,9 @@ bool Backend::reverse_selected_strokes()
       std::memcpy(temporary, &stroke->points[left], sizeof(bGPDspoint));
       std::memcpy(&stroke->points[left], &stroke->points[right], sizeof(bGPDspoint));
       std::memcpy(&stroke->points[right], temporary, sizeof(bGPDspoint));
+      if (stroke->dvert) { // weights follow their points (BKE_gpencil_stroke_flip)
+        std::swap(stroke->dvert[left], stroke->dvert[right]);
+      }
     }
     changed = true;
   }
@@ -2827,8 +2830,18 @@ bool Backend::merge_selected_points(float threshold)
       if (!merge) {
         if (write_index != read_index) {
           std::memcpy(&stroke->points[write_index], &point, sizeof(bGPDspoint));
+          if (stroke->dvert) {
+            // move the weights with the point; the source slot must not keep (and later free) them
+            stroke->dvert[write_index] = stroke->dvert[read_index];
+            stroke->dvert[read_index].dw = nullptr;
+            stroke->dvert[read_index].totweight = 0;
+          }
         }
         ++write_index;
+      }
+      else if (stroke->dvert) {
+        MEM_SAFE_FREE(stroke->dvert[read_index].dw);
+        stroke->dvert[read_index].totweight = 0;
       }
     }
     if (write_index != stroke->totpoints) {
@@ -2909,8 +2922,16 @@ bool Backend::join_selected_strokes()
     destination->flag &= ~GP_STROKE_CYCLIC;
     MEM_SAFE_FREE(destination->triangles);
     destination->tot_triangles = 0;
-    MEM_SAFE_FREE(destination->dvert);
-    MEM_SAFE_FREE(destination->editcurve);
+    if (destination->dvert) {
+      for (int w = 0; w < destination_points; ++w) {
+        MEM_SAFE_FREE(destination->dvert[w].dw);
+      }
+      MEM_SAFE_FREE(destination->dvert);
+    }
+    if (destination->editcurve) {
+      MEM_SAFE_FREE(destination->editcurve->curve_points);
+      MEM_SAFE_FREE(destination->editcurve);
+    }
 
     BLI_remlink(&impl_->frame->strokes, source);
     BKE_gpencil_free_stroke(source);
@@ -3464,6 +3485,11 @@ bool Backend::rotate_stroke(int index, float radians)
 
 bool Backend::rotate_stroke_about(int index, float radians, float center_x, float center_y)
 {
+  // validate before the multiframe branch, which returns early
+  if (!std::isfinite(radians) || !std::isfinite(center_x) || !std::isfinite(center_y)) {
+    impl_->last_error = "invalid stroke rotation";
+    return false;
+  }
   if (impl_->gpd && (impl_->gpd->flag & GP_DATA_STROKE_MULTIEDIT) && impl_->layer) {
     bool changed = false;
     for (bGPDframe *edit_frame = static_cast<bGPDframe *>(impl_->layer->frames.first);
@@ -3551,6 +3577,12 @@ bool Backend::scale_stroke(int index, float scale_x, float scale_y)
 bool Backend::scale_stroke_about(
     int index, float scale_x, float scale_y, float center_x, float center_y)
 {
+  // validate before the multiframe branch, which returns early
+  if (!std::isfinite(scale_x) || !std::isfinite(scale_y) || scale_x == 0.0f || scale_y == 0.0f ||
+      !std::isfinite(center_x) || !std::isfinite(center_y)) {
+    impl_->last_error = "invalid stroke scale";
+    return false;
+  }
   if (impl_->gpd && (impl_->gpd->flag & GP_DATA_STROKE_MULTIEDIT) && impl_->layer) {
     bool changed = false;
     for (bGPDframe *edit_frame = static_cast<bGPDframe *>(impl_->layer->frames.first);
@@ -3633,6 +3665,11 @@ bool Backend::mirror_stroke(int index, bool mirror_x, bool mirror_y)
 bool Backend::mirror_stroke_about(
     int index, bool mirror_x, bool mirror_y, float center_x, float center_y)
 {
+  // validate before the multiframe branch, which returns early
+  if (!std::isfinite(center_x) || !std::isfinite(center_y)) {
+    impl_->last_error = "invalid stroke mirror";
+    return false;
+  }
   if (impl_->gpd && (impl_->gpd->flag & GP_DATA_STROKE_MULTIEDIT) && impl_->layer) {
     bool changed = false;
     for (bGPDframe *edit_frame = static_cast<bGPDframe *>(impl_->layer->frames.first);
@@ -4056,8 +4093,9 @@ bool Backend::end_stroke() {
 
   const int point_count = impl_->gpd->runtime.sbuffer_used;
   const int material_index = impl_->stroke_style.material_index;
-  const short thickness = static_cast<short>(
-      impl_->stroke_style.thickness < 1.0f ? 1.0f : impl_->stroke_style.thickness);
+  const float thickness_f = impl_->stroke_style.thickness;
+  // !(>= 1) also catches NaN; the field is a short, so cap before the cast
+  const short thickness = static_cast<short>(!(thickness_f >= 1.0f) ? 1.0f : std::min(thickness_f, 32767.0f));
 
   /*
    * Commit the real Blender Legacy GP paint buffer into the real
@@ -4621,6 +4659,8 @@ int Backend::fx_add(int layer_index, int type)
   PGFxEntry entry;
   pg_fx_entry_init(&entry, type);
   list->push_back(entry);
+  impl_->stack_revision = next_revision(); // the cached effect output is keyed on this
+  project_grease_gp_tag(impl_->gpd);
   impl_->last_error.clear();
   return static_cast<int>(list->size()) - 1;
 }
@@ -4633,6 +4673,8 @@ bool Backend::fx_remove(int layer_index, int fx_index)
     return false;
   }
   list->erase(list->begin() + fx_index);
+  impl_->stack_revision = next_revision(); // the cached effect output is keyed on this
+  project_grease_gp_tag(impl_->gpd);
   impl_->last_error.clear();
   return true;
 }
@@ -4650,6 +4692,8 @@ bool Backend::fx_move(int layer_index, int from_index, int to_index)
     list->erase(list->begin() + from_index);
     list->insert(list->begin() + to_index, moved);
   }
+  impl_->stack_revision = next_revision(); // the cached effect output is keyed on this
+  project_grease_gp_tag(impl_->gpd);
   impl_->last_error.clear();
   return true;
 }
@@ -4662,6 +4706,8 @@ bool Backend::fx_set_enabled(int layer_index, int fx_index, bool enabled)
     return false;
   }
   (*list)[static_cast<size_t>(fx_index)].enabled = enabled ? 1 : 0;
+  impl_->stack_revision = next_revision(); // the cached effect output is keyed on this
+  project_grease_gp_tag(impl_->gpd);
   impl_->last_error.clear();
   return true;
 }
@@ -4675,6 +4721,8 @@ bool Backend::fx_set_target(int layer_index, int fx_index, int target)
     return false;
   }
   (*list)[static_cast<size_t>(fx_index)].target = target;
+  impl_->stack_revision = next_revision(); // the cached effect output is keyed on this
+  project_grease_gp_tag(impl_->gpd);
   impl_->last_error.clear();
   return true;
 }
@@ -4701,6 +4749,8 @@ bool Backend::fx_set_params(int layer_index, int fx_index, const float *params, 
     entry.params[i] = params[i];
   }
   pg_fx_sanitize(entry.type, entry.params);
+  impl_->stack_revision = next_revision(); // the cached effect output is keyed on this
+  project_grease_gp_tag(impl_->gpd);
   impl_->last_error.clear();
   return true;
 }
@@ -5182,6 +5232,10 @@ bool Backend::apply_legacy_geometry_batch(int stroke_index,
       case LegacyGeometryOpType::MergeDistance:
         BKE_gpencil_stroke_merge_distance(
             impl_->gpd, impl_->frame, stroke, op.value0, op.flag0);
+        // merge/dissolve may free the stroke: stop touching it if it left the frame
+        if (BLI_findindex(&impl_->frame->strokes, stroke) < 0) {
+          stroke = nullptr;
+        }
         break;
 
       case LegacyGeometryOpType::Sample:
@@ -5235,6 +5289,9 @@ bool Backend::apply_legacy_geometry_batch(int stroke_index,
       case LegacyGeometryOpType::Dissolve:
         BKE_gpencil_dissolve_points(
             impl_->gpd, impl_->frame, stroke, static_cast<short>(op.int0));
+        if (BLI_findindex(&impl_->frame->strokes, stroke) < 0) {
+          stroke = nullptr;
+        }
         break;
 
       case LegacyGeometryOpType::FillTriangulate:
@@ -5262,6 +5319,7 @@ bool Backend::apply_legacy_geometry_batch(int stroke_index,
         BKE_gpencil_stroke_set_random_color(stroke);
         break;
     }
+    if (!stroke) break;
   }
 
   impl_->stroke = stroke;

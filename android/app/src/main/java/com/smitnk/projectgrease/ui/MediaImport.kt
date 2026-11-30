@@ -125,14 +125,22 @@ private fun VideoTrimDialog(uri: Uri, controller: EditorController, context: Con
     var state by remember(uri) { mutableStateOf(VideoImportState.LOADING) }
     var fps by remember(uri) { mutableIntStateOf(24) }
     var thumbs by remember(uri) { mutableStateOf<List<Bitmap?>>(emptyList()) }
+    // one retriever for the whole dialog (opening the file for every grab was slow); calls are serialised, it isn't thread-safe
+    val retriever = remember(uri) { MediaMetadataRetriever() }
+    val retrieverOpen = remember(uri) { booleanArrayOf(false) }
+    DisposableEffect(uri) { onDispose { synchronized(retriever) { runCatching { retriever.release() } } } }
     fun grab(frame: Int, size: Int): Bitmap? = runCatching {
-        val mr = MediaMetadataRetriever()
-        try {
-            mr.setDataSource(context, uri)
+        synchronized(retriever) {
+            if (!retrieverOpen[0]) { retriever.setDataSource(context, uri); retrieverOpen[0] = true }
             val us = (frame - 1) * 1_000_000L / fps.coerceAtLeast(1)
-            if (android.os.Build.VERSION.SDK_INT >= 27) mr.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, size, size)
-            else mr.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST)
-        } finally { mr.release() }
+            if (android.os.Build.VERSION.SDK_INT >= 27) retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, size, size)
+            else retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST)?.let { full ->
+                // below API 27 the frame comes at full resolution: shrink it to the size asked for
+                val scale = minOf(1f, size.toFloat() / maxOf(full.width, full.height))
+                if (scale >= 1f) full else Bitmap.createScaledBitmap(full, maxOf(1, (full.width * scale).toInt()), maxOf(1, (full.height * scale).toInt()), true)
+                    .also { if (it !== full) full.recycle() }
+            }
+        }
     }.getOrNull()
     LaunchedEffect(uri) {
         withContext(Dispatchers.IO) { frames = loader?.movieFrames(uri) ?: 0; fps = loader?.movieFps(uri) ?: 24 }
@@ -328,7 +336,10 @@ private fun AudioTrimDialog(uri: Uri, controller: EditorController, context: Con
                     Spacer(Modifier.weight(1f))
                     IconButton(onClick = { pos = a }) { Icon(PgIcons.SkipPrevious, "To the start") }
                     IconButton(onClick = {
-                        val p = player.value ?: runCatching { MediaPlayer().apply { setDataSource(context, uri); prepare() } }.getOrNull()?.also { player.value = it }
+                        val p = player.value ?: runCatching {
+                            val mp = MediaPlayer()
+                            try { mp.apply { setDataSource(context, uri); prepare() } } catch (t: Throwable) { runCatching { mp.release() }; throw t }
+                        }.getOrNull()?.also { player.value = it }
                         if (p != null) {
                             if (playing) { p.pause(); playing = false }
                             else { p.seekTo((if (pos in a until b) pos else a).toInt()); p.start(); playing = true }
@@ -386,19 +397,24 @@ internal fun decodeGifFrames(context: Context, uri: Uri, fps: Int): List<String>
             while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 2048) sample *= 2
             val still = context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }) }
                 ?: error("undecodable image")
-            return@runCatching listOf(save(still, 1))
+            return@runCatching try { listOf(save(still, 1)) } finally { still.recycle() }
         }
         val dur = movie.duration().coerceAtLeast(1)
         val n = ((dur.toLong() * fps.coerceAtLeast(1) + 999) / 1000).toInt().coerceIn(1, 600)
         val out = ArrayList<String>(n)
-        val bmp = Bitmap.createBitmap(movie.width(), movie.height(), Bitmap.Config.ARGB_8888)
-        val canvas = android.graphics.Canvas(bmp)
-        for (k in 0 until n) {
-            bmp.eraseColor(0)
-            @Suppress("DEPRECATION") movie.setTime(((k * 1000L) / fps.coerceAtLeast(1)).toInt().coerceAtMost(dur - 1))
-            @Suppress("DEPRECATION") movie.draw(canvas, 0f, 0f)
-            out.add(save(bmp, k + 1))
-        }
+        // cap the frame size like the still path (~2048 px on the long side): a huge GIF must not run out of memory
+        val scale = minOf(1f, 2048f / maxOf(movie.width(), movie.height()))
+        val bmp = Bitmap.createBitmap(maxOf(1, (movie.width() * scale).toInt()), maxOf(1, (movie.height() * scale).toInt()), Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = android.graphics.Canvas(bmp)
+            canvas.scale(scale, scale)
+            for (k in 0 until n) {
+                bmp.eraseColor(0)
+                @Suppress("DEPRECATION") movie.setTime(((k * 1000L) / fps.coerceAtLeast(1)).toInt().coerceAtMost(dur - 1))
+                @Suppress("DEPRECATION") movie.draw(canvas, 0f, 0f)
+                out.add(save(bmp, k + 1))
+            }
+        } finally { bmp.recycle() }
         out
     }.getOrElse { dir.deleteRecursively(); emptyList() }
 }

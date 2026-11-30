@@ -555,7 +555,8 @@ static int gpencil_count_subdivision_cuts(bGPDstroke *gps)
     }
   }
 
-  if ((gps->flag & GP_STROKE_CYCLIC) && (gps->points[0].flag & GP_SPOINT_SELECT) &&
+  if ((gps->flag & GP_STROKE_CYCLIC) && gps->points != NULL && gps->totpoints >= 2 &&
+      (gps->points[0].flag & GP_SPOINT_SELECT) &&
       (gps->points[gps->totpoints - 1].flag & GP_SPOINT_SELECT))
   {
     totnewpoints++;
@@ -1582,7 +1583,7 @@ static void pgw_remove_unused_slots(PGOpContext *C)
         if (gps->mat_nr >= 0 && gps->mat_nr < gpd->totcol) remap[gps->mat_nr] = 1;
   int kept = 0;
   for (int i = 0; i < gpd->totcol; i++) kept += remap[i];
-  if (kept == 0) remap[MAX2(C->actcol - 1, 0)] = 1;
+  if (kept == 0) remap[CLAMPIS(C->actcol - 1, 0, gpd->totcol - 1)] = 1;
   int j = 0;
   for (int i = 0; i < gpd->totcol; i++) {
     if (remap[i]) {
@@ -1734,7 +1735,7 @@ static int exec_apply_thickness(PGOpContext *C, const float *p, int n)
   LISTBASE_FOREACH (bGPDframe *, gpf, &gpl->frames) {
     LISTBASE_FOREACH (bGPDstroke *, gps, &gpf->strokes) {
       if ((gps->thickness == 0) && (gpl->line_change == 0)) gps->thickness = gpl->thickness;
-      else gps->thickness = gps->thickness + gpl->line_change;
+      else gps->thickness = (short)CLAMPIS((int)gps->thickness + (int)gpl->line_change, 1, 32767); /* short field */
     }
   }
   gpl->thickness = 0.0f;
@@ -1773,7 +1774,7 @@ static int exec_vg_smooth(PGOpContext *C, const float *p, int n)
   bDeformGroup *defgroup = BLI_findlink(&C->gpd->vertex_group_names, def_nr);
   if (defgroup == NULL || (defgroup->flag & DG_LOCK_WEIGHT)) return PG_OPERATOR_CANCELLED; /* "locked" */
   bGPDspoint *pta, *ptb, *ptc;
-  MDeformVert *dverta, *dvertb;
+  MDeformVert *dverta, *dvertb, *dvertc;
   PGW_EDITABLE_STROKES_BEGIN (C->gpd, gpl, gps) {
     if ((gps->totpoints == 0) || (gps->dvert == NULL)) continue;
     for (int s = 0; s < repeat; s++) {
@@ -1783,10 +1784,12 @@ static int exec_vg_smooth(PGOpContext *C, const float *p, int n)
         ptb = &gps->points[i];
         dvertb = &gps->dvert[i];
         ptc = &gps->points[i + 1 < gps->totpoints ? i + 1 : i];
+        dvertc = &gps->dvert[i + 1 < gps->totpoints ? i + 1 : i];
         float wa = BKE_defvert_find_weight(dverta, def_nr);
         float wb = BKE_defvert_find_weight(dvertb, def_nr);
+        float wc = BKE_defvert_find_weight(dvertc, def_nr);
         const float opfac = line_point_factor_v3(&ptb->x, &pta->x, &ptc->x);
-        const float optimal = interpf(wa, wb, opfac);
+        const float optimal = interpf(wa, wc, opfac);
         MDeformWeight *dw = BKE_defvert_ensure_index(dvertb, def_nr);
         if (dw) {
           dw->weight = interpf(wb, optimal, fac);
@@ -1931,7 +1934,7 @@ static int exec_weight_sample(PGOpContext *C, const float *p, int n)
   float closest_weight[2] = {0.0f, 0.0f};
   int closest_count = 0;
   LISTBASE_FOREACH (bGPDlayer *, gpl, &C->gpd->layers) {
-    if (gpl->actframe == NULL) continue;
+    if (gpl->actframe == NULL || (gpl->flag & GP_LAYER_HIDE)) continue;
     LISTBASE_FOREACH (bGPDstroke *, gps, &gpl->actframe->strokes) {
       /* ED_gpencil_stroke_check_collision: the brush square against the stroke's bounds */
       if (mouse[0] + radius < gps->boundbox_min[0] || mouse[0] - radius > gps->boundbox_max[0] ||
@@ -1940,6 +1943,7 @@ static int exec_weight_sample(PGOpContext *C, const float *p, int n)
       if (gps->dvert == NULL) continue;
       for (int i = 0; i < gps->totpoints; i++) {
         const float dist = len_v2v2(&gps->points[i].x, mouse);
+        if (dist > radius) continue; /* outside the brush */
         if ((dist < closest_dist[0]) || (dist < closest_dist[1])) {
           MDeformWeight *dw = BKE_defvert_find_index(&gps->dvert[i], vgroup);
           if (dw == NULL) continue;

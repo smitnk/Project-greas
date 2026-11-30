@@ -37,6 +37,9 @@ char *BLI_strncpy(char *__restrict dst,
 {
   BLI_string_debug_size(dst, dst_maxncpy);
   BLI_assert(dst_maxncpy != 0);
+  if (dst_maxncpy == 0) { /* BLI_assert is compiled out under NDEBUG; dst_maxncpy - 1 would wrap */
+    return dst;
+  }
   size_t srclen = BLI_strnlen(src, dst_maxncpy - 1);
   memcpy(dst, src, srclen);
   dst[srclen] = '\0';
@@ -53,6 +56,9 @@ size_t BLI_vsnprintf_rlen(char *__restrict dst,
   BLI_assert(dst != NULL);
   BLI_assert(dst_maxncpy > 0);
   BLI_assert(format != NULL);
+  if (dst_maxncpy == 0) {
+    return 0;
+  }
   n = (size_t)vsnprintf(dst, dst_maxncpy, format, arg);
   if (n != (size_t)-1 && n < dst_maxncpy) {
     /* pass */
@@ -120,7 +126,7 @@ size_t BLI_string_split_name_number(const char *name,
 
 static int utf8_char_compute_skip(const char c)
 {
-  if (UNLIKELY(c >= 192)) {
+  if (UNLIKELY((unsigned char)c >= 192)) { /* plain char is signed on x86_64: c >= 192 never held */
     if ((c & 0xe0) == 0xc0) {
       return 2;
     }
@@ -166,6 +172,9 @@ char *BLI_strncpy_utf8(char *__restrict dst,
 {
   BLI_assert(dst_maxncpy != 0);
   BLI_string_debug_size(dst, dst_maxncpy);
+  if (dst_maxncpy == 0) {
+    return dst;
+  }
 
   str_utf8_copy_max_bytes_impl(dst, src, dst_maxncpy);
   return dst;
@@ -177,6 +186,9 @@ size_t BLI_strncpy_utf8_rlen(char *__restrict dst,
 {
   BLI_assert(dst_maxncpy != 0);
   BLI_string_debug_size(dst, dst_maxncpy);
+  if (dst_maxncpy == 0) {
+    return 0;
+  }
   char *r_dst = dst;
   dst = str_utf8_copy_max_bytes_impl(dst, src, dst_maxncpy);
   return (size_t)(dst - r_dst);
@@ -216,6 +228,14 @@ bool BLI_uniquename_cb(UniquenameCheckCallback unique_check,
                        size_t name_maxncpy)
 {
   BLI_string_debug_size_after_nil(name, name_maxncpy);
+
+  if (name_maxncpy == 0) {
+    return false;
+  }
+  /* split_name_number memcpy's strlen(name) + 1 into an alloca(name_maxncpy) buffer. */
+  if (memchr(name, '\0', name_maxncpy) == NULL) {
+    name[name_maxncpy - 1] = '\0';
+  }
 
   if (name[0] == '\0') {
     BLI_strncpy(name, defname, name_maxncpy);

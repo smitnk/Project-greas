@@ -26,6 +26,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -300,14 +301,17 @@ private val SPACES = listOf(RigIds.SPACE_WORLD to "World", RigIds.SPACE_POSE to 
                 Text(label, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 Op("Remove", "rigConRemove_$i") { done(rig.removeConstraint(bone, i)) }
             }
+            // the engine has no target getter: the chips show what was picked in this panel
+            var target by remember(bone, i) { mutableStateOf<String?>(null) }
+            var pole by remember(bone, i) { mutableStateOf<String?>(null) }
             Group("Target") {
-                Pick("Armature", false, "rigConTarget_${i}_obj") { done(rig.setConstraintTarget(bone, i, "")) }
-                names.filterIndexed { k, _ -> k != bone }.forEach { n -> Pick(n, false, "rigConTarget_${i}_$n") { done(rig.setConstraintTarget(bone, i, n)) } }
+                Pick("Armature", target == "", "rigConTarget_${i}_obj") { target = ""; done(rig.setConstraintTarget(bone, i, "")) }
+                names.filterIndexed { k, _ -> k != bone }.forEach { n -> Pick(n, target == n, "rigConTarget_${i}_$n") { target = n; done(rig.setConstraintTarget(bone, i, n)) } }
             }
             if (type == RigIds.CON_IK) {
                 Group("Pole Target") {
-                    Pick("None", false, "rigConPole_${i}_none") { done(rig.setConstraintTarget(bone, i, null, pole = true)) }
-                    names.filterIndexed { k, _ -> k != bone }.forEach { n -> Pick(n, false, "rigConPole_${i}_$n") { done(rig.setConstraintTarget(bone, i, n, pole = true)) } }
+                    Pick("None", pole == "", "rigConPole_${i}_none") { pole = ""; done(rig.setConstraintTarget(bone, i, null, pole = true)) }
+                    names.filterIndexed { k, _ -> k != bone }.forEach { n -> Pick(n, pole == n, "rigConPole_${i}_$n") { pole = n; done(rig.setConstraintTarget(bone, i, n, pole = true)) } }
                 }
                 Group("Chain Length ${settings[6].toInt()}") {
                     Op("-", "rigConChainLess_$i", settings[6] > 0f) { set(6, settings[6] - 1f) }
@@ -316,8 +320,10 @@ private val SPACES = listOf(RigIds.SPACE_WORLD to "World", RigIds.SPACE_POSE to 
             }
             Group("Owner Space") { SPACES.forEach { (s, l) -> Pick(l, settings[1].toInt() == s, "rigConOwner_${i}_$s") { set(1, s.toFloat()) } } }
             Group("Target Space") { SPACES.forEach { (s, l) -> Pick(l, settings[2].toInt() == s, "rigConTargetSpace_${i}_$s") { set(2, s.toFloat()) } } }
-            Text("Influence %.2f".format(settings[0]))
-            Slider(settings[0], { settings[0] = it; rig.setConstraint(bone, i, settings); controller.render() },
+            // the slider's own state: settings is a fresh copy on every composition, writing into it never recomposed the thumb
+            var influence by remember(bone, i, settings[0]) { mutableFloatStateOf(settings[0]) }
+            Text("Influence %.2f".format(influence))
+            Slider(influence, { influence = it; settings[0] = it; rig.setConstraint(bone, i, settings); controller.render() },
                 onValueChangeFinished = { done(true) },
                 modifier = Modifier.heightIn(min = 48.dp).testTag("rigConInfluence_$i").semantics { contentDescription = "$label influence" })
         }

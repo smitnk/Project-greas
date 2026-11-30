@@ -39,7 +39,10 @@ struct tGPspoint *ED_gpencil_sbuffer_ensure(struct tGPspoint *buffer_array,
       *buffer_size = GP_STROKE_BUFFER_CHUNK;
     }
     else {
-      *buffer_size += GP_STROKE_BUFFER_CHUNK;
+      /* callers may add several points at once: grow until the new point fits */
+      do {
+        *buffer_size += GP_STROKE_BUFFER_CHUNK;
+      } while (*buffer_size < *buffer_used + 1);
       p = MEM_recallocN(buffer_array,
                         sizeof(struct tGPspoint) * *buffer_size);
     }
@@ -71,6 +74,10 @@ void gpencil_subdivide_stroke(bGPdata *gpd, bGPDstroke *gps, const int subdivide
   bGPDspoint *temp_points;
   int totnewpoints, oldtotpoints;
   int i2;
+
+  if (gps == NULL || gps->points == NULL || gps->totpoints < 2 || subdivide <= 0) {
+    return;
+  }
 
   /* loop as many times as levels */
   for (int s = 0; s < subdivide; s++) {

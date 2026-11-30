@@ -56,6 +56,10 @@ fun ProjectGreaseEglViewport(
                                 GPNative.nativeBlenderGpConnected(handle)
                         )
                         controller.render()
+                    } else if (handle != 0L) {
+                        // a renderer the controller never got would leak, and the next surfaceCreated would make a second
+                        GPNative.nativeDestroyEglRenderer(handle)
+                        view.setRendererHandle(0L)
                     }
                 }
 

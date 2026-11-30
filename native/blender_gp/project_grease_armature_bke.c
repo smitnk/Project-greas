@@ -311,7 +311,9 @@ static void equalize_cubic_bezier(const float control[4][3],
     sum += segment_scales[i];
   }
 
-  dist_step /= sum;
+  if (sum != 0.0f) { /* ADAPTED: all-zero scales would give inf/NaN parameters */
+    dist_step /= sum;
+  }
 
   r_t_points[0] = 0.0f;
 
@@ -323,7 +325,9 @@ static void equalize_cubic_bezier(const float control[4][3],
       nr++;
     }
 
-    float fac = (pdist[nr] - dist) / (pdist[nr] - pdist[nr - 1]);
+    /* ADAPTED: coincident control points make the segment length 0 (0/0 = NaN). */
+    const float seg_len = pdist[nr] - pdist[nr - 1];
+    float fac = (seg_len != 0.0f) ? (pdist[nr] - dist) / seg_len : 0.0f;
 
     r_t_points[i] = (nr - fac) / temp_segments;
   }
@@ -988,6 +992,9 @@ void BKE_pchan_bbone_deform_segment_index(const bPoseChannel *pchan,
 {
   int segments = pchan->bone->segments;
 
+  if (!isfinite(pos)) { /* ADAPTED: CLAMP keeps NaN, and (int)floorf(NaN) is UB */
+    pos = 0.0f;
+  }
   CLAMP(pos, 0.0f, 1.0f);
 
   /* Calculate the indices of the 2 affecting b_bone segments.
@@ -1500,7 +1507,14 @@ void BKE_armature_where_is_bone(Bone *bone, const Bone *bone_parent, const bool 
   /* Bone Space */
   sub_v3_v3v3(vec, bone->tail, bone->head);
   bone->length = len_v3(vec);
-  vec_roll_to_mat3(vec, bone->roll, bone->bone_mat);
+  if (bone->length == 0.0f) {
+    /* ADAPTED: a zero vector gives cos(roll) * I, singular at roll = +-pi/2; use the +Y rest axis. */
+    const float rest[3] = {0.0f, 1.0f, 0.0f};
+    vec_roll_to_mat3(rest, bone->roll, bone->bone_mat);
+  }
+  else {
+    vec_roll_to_mat3(vec, bone->roll, bone->bone_mat);
+  }
 
   /* this is called on old file reading too... */
   if (bone->xwidth == 0.0f) {
@@ -1625,7 +1639,9 @@ static void b_bone_deform(const bPoseChannel *pchan,
   y = mat[0][1] * co[0] + mat[1][1] * co[1] + mat[2][1] * co[2] + mat[3][1];
 
   /* Calculate the indices of the 2 affecting b_bone segments. */
-  BKE_pchan_bbone_deform_segment_index(pchan, y / pchan->bone->length, &index, &blend);
+  /* ADAPTED: a zero-length bone would make y / length NaN (0/0) or inf. */
+  BKE_pchan_bbone_deform_segment_index(
+      pchan, pchan->bone->length > FLT_EPSILON ? y / pchan->bone->length : 0.0f, &index, &blend);
 
   pchan_deform_accumulate(
       &quats[index], mats[index + 1].mat, co, weight * (1.0f - blend), vec, dq, defmat);
@@ -3789,7 +3805,8 @@ static float get_weight(float dist, float decay_rad, float dif_rad)
     weight = 1.0f;
   }
   else {
-    weight = interpf(0.0f, 0.9f, (dist - decay_rad) / dif_rad);
+    /* ADAPTED: dif_rad == 0 (decay 0) divided by zero: treat as fully past the falloff. */
+    weight = interpf(0.0f, 0.9f, (dif_rad != 0.0f) ? (dist - decay_rad) / dif_rad : 1.0f);
   }
 
   return weight;

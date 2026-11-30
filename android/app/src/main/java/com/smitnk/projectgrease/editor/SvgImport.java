@@ -27,13 +27,18 @@ public final class SvgImport {
 
     private static final Pattern ELEMENT = Pattern.compile("<(path|polyline|polygon|line|rect|circle|ellipse)\\b([^>]*)>", Pattern.CASE_INSENSITIVE);
     private static final Pattern GROUP = Pattern.compile("<g\\b([^>]*)>|</g\\s*>", Pattern.CASE_INSENSITIVE);
-    private static final Pattern ATTR = Pattern.compile("([a-zA-Z_:][-a-zA-Z0-9_:.]*)\\s*=\\s*\"([^\"]*)\"");
+    private static final Pattern ATTR = Pattern.compile("([a-zA-Z_:][-a-zA-Z0-9_:.]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')");
+    /** Comments, CDATA, the DOCTYPE and the non-rendered containers (their shapes are definitions, not drawing). */
+    private static final Pattern SKIPPED = Pattern.compile(
+        "<!--.*?-->|<!\\[CDATA\\[.*?\\]\\]>|<!DOCTYPE[^\\[>]*(?:\\[.*?\\])?[^>]*>|<(defs|clipPath|mask|symbol|metadata|pattern|marker)\\b[^>]*?(?:/>|>.*?</\\1\\s*>)",
+        Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
     private static final Pattern NUMBER = Pattern.compile("[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?");
 
     private SvgImport() {}
 
     public static List<Stroke> parse(String svg) {
         List<Stroke> out = new ArrayList<>();
+        svg = SKIPPED.matcher(svg).replaceAll("");
         Matcher m0 = ELEMENT.matcher(svg);
         // one pass over the <g> / </g> tags, in step with the elements: the open groups' transforms form a stack
         Matcher groups = GROUP.matcher(svg);
@@ -42,7 +47,7 @@ public final class SvgImport {
         while (m0.find()) {
             while (haveGroup && groups.end() <= m0.start()) {
                 if (groups.group().startsWith("</")) { if (!stack.isEmpty()) stack.pop(); }
-                else stack.push(transform(attrs(groups.group(1)).get("transform")));
+                else if (!groups.group(1).trim().endsWith("/")) stack.push(transform(attrs(groups.group(1)).get("transform"))); // <g/> opens nothing
                 haveGroup = groups.find();
             }
             String tag = m0.group(1).toLowerCase(Locale.ROOT);
@@ -126,7 +131,7 @@ public final class SvgImport {
     private static java.util.Map<String, String> attrs(String text) {
         java.util.Map<String, String> map = new java.util.HashMap<>();
         Matcher m = ATTR.matcher(text);
-        while (m.find()) map.put(m.group(1).toLowerCase(Locale.ROOT), m.group(2));
+        while (m.find()) map.put(m.group(1).toLowerCase(Locale.ROOT), m.group(2) != null ? m.group(2) : m.group(3));
         return map;
     }
 
@@ -138,7 +143,10 @@ public final class SvgImport {
     static float[] numbers(String text) {
         Matcher m = NUMBER.matcher(text);
         List<Float> list = new ArrayList<>();
-        while (m.find()) list.add(Float.parseFloat(m.group()));
+        while (m.find()) {
+            float v = Float.parseFloat(m.group());
+            list.add(Float.isFinite(v) ? v : 0f); // 1e999 parses to Infinity: a stroke point at infinity would poison the bounds
+        }
         float[] r = new float[list.size()];
         for (int i = 0; i < r.length; i++) r[i] = list.get(i);
         return r;
@@ -182,25 +190,41 @@ public final class SvgImport {
     /** Path data to strokes; every M starts a new stroke, Z closes the current one. */
     static List<Stroke> path(String d) {
         List<Stroke> out = new ArrayList<>();
-        Matcher tok = Pattern.compile("[MmLlHhVvCcSsQqTtAaZz]|" + NUMBER.pattern()).matcher(d);
-        List<String> tokens = new ArrayList<>();
-        while (tok.find()) tokens.add(tok.group());
         Stroke cur = null;
         float x = 0, y = 0, sx = 0, sy = 0, lcx = 0, lcy = 0;
         char cmd = 0, prev = 0;
-        int i = 0;
-        while (i < tokens.size()) {
-            String t = tokens.get(i);
-            if (Character.isLetter(t.charAt(0))) { cmd = t.charAt(0); i++; if (cmd == 'Z' || cmd == 'z') {
+        // a scanner, not a token list: arc flags are single characters ("a1 1 0 011 1" has the flags 0 and 1, then x = 1)
+        Matcher num = NUMBER.matcher(d);
+        int len = d.length();
+        int[] at = {0};
+        while (true) {
+            skipSeparators(d, at);
+            if (at[0] >= len) break;
+            char ch = d.charAt(at[0]);
+            if (Character.isLetter(ch)) { cmd = ch; at[0]++; if (cmd == 'Z' || cmd == 'z') {
                 if (cur != null) cur.closed = true;
-                x = sx; y = sy; cur = null; prev = cmd; continue; } }
+                x = sx; y = sy; cur = null; prev = cmd; continue; } continue; }
+            if (cmd == 0) break; // numbers before any command
             boolean rel = Character.isLowerCase(cmd);
             char c = Character.toUpperCase(cmd);
             int need = c == 'H' || c == 'V' ? 1 : c == 'C' ? 6 : c == 'S' || c == 'Q' ? 4 : c == 'A' ? 7 : 2;
-            if (i + need > tokens.size()) break;
             float[] v = new float[need];
-            for (int k = 0; k < need; k++) v[k] = Float.parseFloat(tokens.get(i + k));
-            i += need;
+            boolean ok = true;
+            for (int k = 0; k < need && ok; k++) {
+                skipSeparators(d, at);
+                if (c == 'A' && (k == 3 || k == 4)) {
+                    char fl = at[0] < len ? d.charAt(at[0]) : 0;
+                    if (fl == '0' || fl == '1') { v[k] = fl - '0'; at[0]++; } else ok = false;
+                } else {
+                    num.region(at[0], len);
+                    if (num.lookingAt()) {
+                        v[k] = Float.parseFloat(num.group());
+                        at[0] = num.end();
+                        if (!Float.isFinite(v[k])) ok = false;
+                    } else ok = false;
+                }
+            }
+            if (!ok) break; // incomplete or malformed argument list (a letter where a number belongs, "M10 Z"): keep what was read
             float ox = rel ? x : 0, oy = rel ? y : 0;
             if (c != 'M' && cur == null) { // drawing after Z (or without M) starts at the current point
                 cur = new Stroke(); out.add(cur); cur.points.add(new float[]{x, y});
@@ -259,6 +283,13 @@ public final class SvgImport {
             prev = cmd;
         }
         return out;
+    }
+
+    private static void skipSeparators(String d, int[] at) {
+        while (at[0] < d.length()) {
+            char c = d.charAt(at[0]);
+            if (c == ',' || Character.isWhitespace(c)) at[0]++; else break;
+        }
     }
 
     /** SVG 1.1 implementation notes F.6.5: endpoint to centre parameterization, then sampled. */

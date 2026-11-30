@@ -240,6 +240,7 @@ object CanvasMapping {
         val cw = canvasW.coerceAtLeast(1)
         val ch = canvasH.coerceAtLeast(1)
         val fit = pixelsPerUnit(viewW, viewH, cw, ch, zoom)
+        if (!fit.isFinite() || fit <= 0f) return cw * 0.5f to ch * 0.5f // no view yet (size or zoom 0): nothing to divide by
         val (rx, ry) = rotate(rawX, rawY, viewW, viewH, -rotation)
         val ox = (viewW - cw * fit) * 0.5f + panX
         val oy = (viewH - ch * fit) * 0.5f + panY

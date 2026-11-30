@@ -53,11 +53,14 @@ fun TraceImageDialog(controller: EditorController, context: Context, onDismiss: 
     var tolerance by remember { mutableFloatStateOf(0.6f) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val image = decodeForTrace(context, uri)
-        val count = if (image == null) 0
-        else controller.traceImage(image.first, image.second, image.third, threshold, traceBright, tolerance)
-        toast(context, if (image == null) "Could not read the image" else if (count > 0) "Traced $count outlines" else "No outlines found")
-        if (count > 0) onDismiss()
+        val th = threshold; val bright = traceBright; val tol = tolerance
+        // the file is read and decoded off the main thread; the engine import runs back here
+        inBackground(null, { decodeForTrace(context, uri) }) { image ->
+            val count = if (image == null) 0
+            else controller.traceImage(image.first, image.second, image.third, th, bright, tol)
+            toast(context, if (image == null) "Could not read the image" else if (count > 0) "Traced $count outlines" else "No outlines found")
+            if (count > 0) onDismiss()
+        }
     }
     AlertDialog(
         onDismissRequest = onDismiss,

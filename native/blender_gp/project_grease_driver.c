@@ -222,6 +222,7 @@ static bool path_write(const AnimationEvalContext *ctx, const PGPath *p, int ind
   PGProp *prop;
   float *v = path_value_ptr(ctx->arm, p, index, &prop);
   if (!v) return false;
+  if (!isfinite(value)) return true; /* skip the write; false would permanently invalidate the driver */
   if (prop) CLAMP(value, prop->min, prop->max);
   *v = value;
   return true;
@@ -711,7 +712,15 @@ static ExprPyLike_Parsed *driver_compile_simple_expr_impl(ChannelDriver *driver)
 {
   /* Prepare parameter names. */
   int names_len = BLI_listbase_count(&driver->variables);
-  const char **names = BLI_array_alloca(names, names_len + VAR_INDEX_CUSTOM);
+  /* Heap above 64 entries: alloca sized by an imported variable count can overflow the stack. */
+  const char *names_stack[64];
+  const char **names = names_stack;
+  if (names_len + VAR_INDEX_CUSTOM > 64) {
+    names = MEM_mallocN(sizeof(*names) * (size_t)(names_len + VAR_INDEX_CUSTOM), __func__);
+    if (names == NULL) {
+      return NULL;
+    }
+  }
   int i = VAR_INDEX_CUSTOM;
 
   names[VAR_INDEX_FRAME] = "frame";
@@ -720,7 +729,12 @@ static ExprPyLike_Parsed *driver_compile_simple_expr_impl(ChannelDriver *driver)
     names[i++] = dvar->name;
   }
 
-  return BLI_expr_pylike_parse(driver->expression, names, names_len + VAR_INDEX_CUSTOM);
+  ExprPyLike_Parsed *parsed = BLI_expr_pylike_parse(
+      driver->expression, names, names_len + VAR_INDEX_CUSTOM);
+  if (names != names_stack) {
+    MEM_freeN((void *)names);
+  }
+  return parsed;
 }
 
 static float driver_get_variable_value(const AnimationEvalContext *anim_eval_context,
@@ -735,7 +749,14 @@ static bool driver_evaluate_simple_expr(const AnimationEvalContext *anim_eval_co
 {
   /* Prepare parameter values. */
   int vars_len = BLI_listbase_count(&driver->variables);
-  double *vars = BLI_array_alloca(vars, vars_len + VAR_INDEX_CUSTOM);
+  double vars_stack[64];
+  double *vars = vars_stack;
+  if (vars_len + VAR_INDEX_CUSTOM > 64) {
+    vars = MEM_mallocN(sizeof(*vars) * (size_t)(vars_len + VAR_INDEX_CUSTOM), __func__);
+    if (vars == NULL) {
+      return false;
+    }
+  }
   int i = VAR_INDEX_CUSTOM;
 
   vars[VAR_INDEX_FRAME] = time;
@@ -748,10 +769,13 @@ static bool driver_evaluate_simple_expr(const AnimationEvalContext *anim_eval_co
   double result_val;
   eExprPyLike_EvalStatus status = BLI_expr_pylike_eval(
       expr, vars, vars_len + VAR_INDEX_CUSTOM, &result_val);
+  if (vars != vars_stack) {
+    MEM_freeN(vars);
+  }
 
   switch (status) {
     case EXPR_PYLIKE_SUCCESS:
-      if (isfinite(result_val)) {
+      if (isfinite(result_val) && isfinite((float)result_val)) { /* double > FLT_MAX narrows to inf */
         *result = (float)result_val;
       }
       return true;
@@ -760,7 +784,7 @@ static bool driver_evaluate_simple_expr(const AnimationEvalContext *anim_eval_co
     case EXPR_PYLIKE_MATH_ERROR:
       CLOG_ERROR(&LOG, "%s in Driver: '%s'", message, driver->expression);
 
-      driver->flag |= DRIVER_FLAG_INVALID;
+      driver->flag |= DRIVER_FLAG_INVALID; /* as Blender 3.6 */
       return true;
 
     default:

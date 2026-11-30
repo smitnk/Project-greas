@@ -7,6 +7,7 @@
 // for the revealage buffer; on GLES 3 one draw writes both through glDrawBuffers) and the GL blend state of Blender's passes is evaluated in the shader
 // from a copy of the buffer it blends onto. The shader math is the same as the C executor of
 // project_grease_shader_fx.c, which the host tests compare against.
+#include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <cstdlib>
 
@@ -98,7 +99,7 @@ const char* kind_body(int kind) {
         "void main(){ vec2 uv0 = gl_FragCoord.xy / uSize; vec2 pixel_size = 1.0 / uSize; vec2 ofs = offset * pixel_size;\n"
         "  fragColor = vec4(0.0); fragRevealage = vec4(0.0); float weight_accum = 0.0;\n"
         "  for (int k = 0; k <= 64; k++) { int i = k - sampCount; if (i > sampCount) break;\n"
-        "    float x = float(i) / float(sampCount); float weight = gaussian_weight(x); weight_accum += weight;\n"
+        "    float x = float(i) / float(sampCount < 1 ? 1 : sampCount); float weight = gaussian_weight(x); weight_accum += weight;\n"
         "    vec2 uv = uv0 + ofs * x;\n"
         "    fragColor.rgb += texture2D(colorBuf, uv).rgb * weight; fragRevealage.rgb += texture2D(revealBuf, uv).rgb * weight; }\n"
         "  fragColor /= weight_accum; fragRevealage /= weight_accum;\n";
@@ -127,7 +128,7 @@ const char* kind_body(int kind) {
         "void main(){ vec2 uv0 = gl_FragCoord.xy / uSize; vec2 pixel_size = 1.0 / uSize; vec2 ofs = offset * pixel_size;\n"
         "  fragColor = vec4(0.0); fragRevealage = vec4(0.0); float weight_accum = 0.0;\n"
         "  for (int k = 0; k <= 64; k++) { int i = k - sampCount; if (i > sampCount) break;\n"
-        "    float x = float(i) / float(sampCount); float weight = gaussian_weight(x); weight_accum += weight;\n"
+        "    float x = float(i) / float(sampCount < 1 ? 1 : sampCount); float weight = gaussian_weight(x); weight_accum += weight;\n"
         "    vec2 uv = uv0 + ofs * x; vec3 col = texture2D(colorBuf, uv).rgb; vec3 rev = texture2D(revealBuf, uv).rgb;\n"
         "    if (threshold.x > -1.0) {\n"
         "      if (threshold.y > -1.0) { if (any(greaterThan(abs(col - vec3(threshold)), vec3(threshold.w)))) weight = 0.0; }\n"
@@ -146,7 +147,7 @@ const char* kind_body(int kind) {
         "void main(){ vec2 uv0 = gl_FragCoord.xy / uSize;\n"
         "  fragRevealage = vec4(0.0); fragColor = vec4(0.0); float weight_accum = 0.0;\n"
         "  for (int k = 0; k <= 64; k++) { int i = k - sampCount; if (i > sampCount) break;\n"
-        "    float x = float(i) / float(sampCount); float weight = gaussian_weight(x); weight_accum += weight;\n"
+        "    float x = float(i) / float(sampCount < 1 ? 1 : sampCount); float weight = gaussian_weight(x); weight_accum += weight;\n"
         "    vec2 uv = uv0 + blurDir * x + uvOffset; vec3 col = texture2D(revealBuf, uv).rgb;\n"
         "    if (any(notEqual(vec2(0.0), floor(uv)))) col = vec3(0.0);\n"
         "    fragRevealage.rgb += col * weight; }\n"
@@ -161,7 +162,7 @@ const char* kind_body(int kind) {
         "void main(){ vec2 uv0 = gl_FragCoord.xy / uSize;\n"
         "  fragRevealage = vec4(0.0); fragColor = vec4(0.0); float weight_accum = 0.0;\n"
         "  for (int k = 0; k <= 64; k++) { int i = k - sampCount; if (i > sampCount) break;\n"
-        "    float x = float(i) / float(sampCount); float weight = gaussian_weight(x); weight_accum += weight;\n"
+        "    float x = float(i) / float(sampCount < 1 ? 1 : sampCount); float weight = gaussian_weight(x); weight_accum += weight;\n"
         "    vec2 uv = uv0.x * uvRotX + uv0.y * uvRotY + uvOffset; uv += blurDir * x;\n"
         "    float wave_time = dot(uv, waveDir.xy); uv += sin(wave_time + wavePhase) * waveOffset;\n"
         "    vec3 col = texture2D(revealBuf, uv).rgb;\n"
@@ -254,8 +255,9 @@ bool ensure_convert_composite() {
   if (!g_composite.id) {
     const std::string fs = std::string(fs_header()) +
       "void main(){ vec2 uv = gl_FragCoord.xy / uSize;\n"
-      "  if (uOut == 0) gl_FragColor = vec4(texture2D(revealBuf, uv).rgb, 1.0);\n"
-      "  else gl_FragColor = vec4(texture2D(colorBuf, uv).rgb, 0.0); }\n";
+      "  vec3 rv = texture2D(revealBuf, uv).rgb; float ra = floor(clamp(dot(rv, vec3(0.333334)), 0.0, 1.0) * 255.0 + 0.5) / 255.0;\n"
+      "  if (uOut == 0) gl_FragColor = vec4(rv, ra);\n"       // frame *= R: alpha *= the layer's revealage
+      "  else gl_FragColor = vec4(texture2D(colorBuf, uv).rgb, 1.0 - ra); }\n"; // frame += C: alpha += coverage
     if (!link(g_composite, fs)) return false;
   }
   if (!g_vbo) {
@@ -374,7 +376,7 @@ void draw_triangle() {
 
 void set_pass_uniforms(const Program& pr, const PGFxPass& p) {
   const GLuint g = pr.id;
-  set2(g, "offset", p.offset); seti(g, "sampCount", p.samp_count);
+  set2(g, "offset", p.offset); seti(g, "sampCount", std::max(0, std::min(32, int(p.samp_count)))); // the loops run 2 * samp + 1 <= 65 taps
   set3(g, "lowColor", p.low_color); set3(g, "highColor", p.high_color); setf(g, "factor", p.factor); seti(g, "mode", p.mode);
   set2(g, "axisFlip", p.axis_flip); set2(g, "waveDir", p.wave_dir); set2(g, "waveOffset", p.wave_offset);
   setf(g, "wavePhase", p.wave_phase);
@@ -405,8 +407,18 @@ extern "C" int project_grease_fx_pass_count(const PGFxEntry* entries, int count,
 
 // Starts a layer: binds the offscreen layer buffer cleared to transparent black. The caller draws
 // the layer into it with premultiplied-alpha blending and then calls project_grease_fx_end_layer.
+static void fx_reset_impl(bool alive);
+static EGLContext g_fx_owner = EGL_NO_CONTEXT;  // the EGL context the effect buffers / programs belong to
+
 extern "C" int project_grease_fx_begin_layer(int w, int h) {
   if (w <= 0 || h <= 0) return 0;
+  // GL names belong to one context (no sharing between renderers / exports): another context never uses
+  // or deletes them, it forgets them (they die with their context) and builds its own
+  const EGLContext ctx = eglGetCurrentContext();
+  if (g_fx_owner != ctx) {
+    if (g_fx_owner != EGL_NO_CONTEXT) fx_reset_impl(false);
+    g_fx_owner = ctx;
+  }
   // the framebuffer to composite onto is the one bound now (creating the buffers rebinds FBOs)
   glGetIntegerv(GL_FRAMEBUFFER_BINDING, &g_prev_fbo);
   glGetIntegerv(GL_VIEWPORT, g_prev_viewport);
@@ -606,6 +618,9 @@ extern "C" int project_grease_fx_end_layer_blend(const PGFxEntry* entries, int c
 }
 
 static void fx_reset_impl(bool alive) {
+  // buffers of another context are only forgotten (deleting their names here would hit this context's)
+  if (alive && g_fx_owner != EGL_NO_CONTEXT && g_fx_owner != eglGetCurrentContext()) alive = false;
+  g_fx_owner = EGL_NO_CONTEXT;
   if (alive && g_blend.id) glDeleteProgram(g_blend.id);
   g_blend = Program();
   for (Program& p : g_prog) { if (alive && p.id) glDeleteProgram(p.id); p = Program(); }

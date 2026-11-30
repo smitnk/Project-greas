@@ -147,6 +147,9 @@ void pg_mod2_sanitize(int type, float p[PG_MOD_MAX_PARAMS])
         float *q = p + PG_P_TIME_SEG + 4 * i;
         q[2] = m2_int(q[2], 0, 2);
         if (q[3] < 1) q[3] = 1; /* stacks saved before segments: repeat 0 -> 1 */
+        q[0] = m2_int(q[0], 0, 32767);
+        q[1] = m2_int(q[1], 0, 32767);
+        if (q[3] > 32767) q[3] = 32767;
         if (q[0] == 0 && q[1] == 0) { q[0] = 1; q[1] = 2; }
       }
       break;
@@ -699,8 +702,8 @@ static int m2_envelope_deform(const PGModContext *ctx, const float *p, bGPDstrok
   /* ADAPTED: Blender's pressure per object unit is 1000 / ((thickness + line_change) * pixfactor)
    * (MOD_gpencil_legacy_envelope.c deformStroke); PG moves points in canvas pixels, so per pixel it
    * is that divided by PG_MOD_PIXELS_PER_UNIT. */
-  const float pixfactor = 1000.0f / (((float)gps->thickness + line_change) * ctx->gpd->pixfactor *
-                                     PG_MOD_PIXELS_PER_UNIT);
+  const float pixfactor = 1000.0f / (fmaxf((float)gps->thickness + line_change, 1.0f) *
+                                     fmaxf(ctx->gpd->pixfactor, 1e-4f) * PG_MOD_PIXELS_PER_UNIT);
   apply_stroke_envelope(gps, spread, -1, false, p[PG_P_ENVELOPE_THICKNESS], pixfactor);
   return 1;
 }
@@ -716,7 +719,7 @@ static int m2_envelope_generate(const PGModContext *ctx, const PGModEntry *e)
   const float thickness = p[PG_P_ENVELOPE_THICKNESS];
   const float strength = p[PG_P_ENVELOPE_STRENGTH];
   if (spread <= 0) return 0;
-  static Object ob_stub;
+  Object ob_stub = {0};
   Object *ob = &ob_stub;
   ob->data = ctx->gpd;
   bGPDframe *gpf = ctx->gpf;
@@ -897,7 +900,7 @@ static int m2_weight_modifier(const PGModContext *ctx, const PGModEntry *e, bGPD
   float weight_pt = 1.0f;
   const float ref[2] = {cosf(p[PG_P_WANGLE_ANGLE]), sinf(p[PG_P_WANGLE_ANGLE])};
   for (int i = 0; i < gps->totpoints; i++) {
-    if (gps->totpoints == 1) { weight_pt = 1.0f; break; }
+    if (gps->totpoints == 1) { weight_pt = 1.0f; break; } /* as Blender 3.6 */
     const bGPDspoint *pt1 = (i > 0) ? &gps->points[i] : &gps->points[i + 1];
     const bGPDspoint *pt2 = (i > 0) ? &gps->points[i - 1] : &gps->points[i];
     float vx = pt1->x - pt2->x, vy = -(pt1->y - pt2->y);
@@ -936,7 +939,7 @@ static int m2_texture(const PGModContext *ctx, const float *p, bGPDstroke *gps)
     }
     for (int i = 0; i < gps->totpoints; i++) {
       bGPDspoint *pt = &gps->points[i];
-      pt->uv_fac /= totlen;
+      if (totlen > FLT_EPSILON) pt->uv_fac /= totlen; /* zero-length stroke: skip the 0 divide */
       pt->uv_fac *= p[PG_P_TEXTURE_UV_SCALE];
       pt->uv_fac += p[PG_P_TEXTURE_UV_OFFSET];
       pt->uv_rot += p[PG_P_TEXTURE_ALIGN_ROT];

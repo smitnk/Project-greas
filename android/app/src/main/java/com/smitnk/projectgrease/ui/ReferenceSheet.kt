@@ -95,11 +95,13 @@ internal fun ReferenceSheet(controller: EditorController, context: Context, onDi
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val bytes = runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
-        val added = if (bytes == null) 0 else reference.importObj(bytes, cw, ch)
-        toast(context, if (added > 0) "Imported $added objects" else "Not a usable OBJ file")
-        tick++
-        redraw()
+        // the file is read off the main thread; the import into the reference scene runs back on it
+        inBackground(null, { runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull() }) { bytes ->
+            val added = if (bytes == null) 0 else reference.importObj(bytes, cw, ch)
+            toast(context, if (added > 0) "Imported $added objects" else "Not a usable OBJ file")
+            tick++
+            redraw()
+        }
     }
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {

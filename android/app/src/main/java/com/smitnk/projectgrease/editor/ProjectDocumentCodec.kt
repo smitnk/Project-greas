@@ -233,7 +233,8 @@ object ProjectDocumentCodec {
             layers.put(layerJson)
         }
         root.put("layers", layers)
-        native.armatureJson().takeIf { it.isNotEmpty() }?.let { root.put("armature", JSONObject(it)) }
+        // a malformed armature string from the engine must not lose the whole save
+        native.armatureJson().takeIf { it.isNotEmpty() }?.let { text -> runCatching { JSONObject(text) }.getOrNull()?.let { root.put("armature", it) } }
         return root
     }
 
@@ -293,8 +294,8 @@ object ProjectDocumentCodec {
                 val number = frame.number.coerceAtLeast(1)
                 if (frameIndex == 0) {
                     if (!native.createFrame(number) && !native.selectFrame(number)) return false
-                } else if (!native.createFrame(number)) {
-                    return false
+                } else if (!native.createFrame(number) && !native.selectFrame(number)) {
+                    return false // a duplicate frame number in the file: the later keyframe's strokes are merged into the existing one
                 }
                 if (!native.selectFrame(number)) return false
                 if (frame.keyType != 0 && !native.setFrameKeyType(number, frame.keyType)) return false
@@ -330,7 +331,7 @@ object ProjectDocumentCodec {
                 name = json.optString("name", ""),
                 visible = json.optBoolean("visible", true),
                 locked = json.optBoolean("locked", false),
-                opacity = json.optDouble("opacity", 1.0).toFloat(),
+                opacity = json.optDouble("opacity", 1.0).toFloat().let { if (it.isFinite()) it.coerceIn(0f, 1f) else 1f },
                 blendMode = json.optInt("blend", 0).coerceIn(0, 5),
                 tint = floats(json.optJSONArray("tint"), 4),
                 lineChange = json.optInt("lineChange", 0),
@@ -367,7 +368,7 @@ object ProjectDocumentCodec {
         return StrokeRecord(
             points = points,
             materialIndex = json.optInt("material", 0).coerceAtLeast(0),
-            thickness = json.optDouble("thickness", 1.0).toFloat(),
+            thickness = json.optDouble("thickness", 1.0).toFloat().let { if (it.isFinite()) it.coerceIn(0f, 10_000f) else 1f },
             cyclic = json.optBoolean("cyclic", false),
             fillOpacity = json.optDouble("fillOpacity", 1.0).toFloat(),
             fillColor = floats(json.optJSONArray("fillColor"), 4),

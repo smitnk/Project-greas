@@ -49,6 +49,25 @@
 #define GP_FIND_NEAREST_EPSILON 1e-6f
 #define GP_STROKE_HASH_BITSHIFT 16
 
+/* Dedupe key for the find-nearest buffer: (stroke, point). Blender's (gps_index << 16) + index restarts
+ * gps_index for every frame, so multiframe strokes of different frames collided. */
+typedef struct PGWpointKey {
+  const bGPDstroke *gps;
+  int index;
+} PGWpointKey;
+
+static unsigned int pgw_point_key_hash(const void *key)
+{
+  const PGWpointKey *k = key;
+  return BLI_ghashutil_ptrhash(k->gps) ^ ((unsigned int)k->index * 2654435761u);
+}
+
+static bool pgw_point_key_cmp(const void *a, const void *b)
+{
+  const PGWpointKey *ka = a, *kb = b;
+  return ka->gps != kb->gps || ka->index != kb->index; /* GHashCmpFP: true when different */
+}
+
 /* Grid of Colors for Smear. */
 typedef struct tGP_Grid {
   /** Lower right corner of rectangle of grid cell. */
@@ -202,7 +221,7 @@ static void gpencil_select_buffer_ensure(tGP_BrushWeightpaintData *gso, const bo
 
     /* Stroke point hash table (for duplicate checking.) */
     if (gso->fn_added == NULL) {
-      gso->fn_added = BLI_ghash_int_new("GP weight paint find nearest");
+      gso->fn_added = BLI_ghash_new(pgw_point_key_hash, pgw_point_key_cmp, "GP weight paint find nearest");
     }
 
     /* KDtree of stroke points. */
@@ -401,11 +420,20 @@ static bool brush_blur_apply(tGP_BrushWeightpaintData *gso,
   if (count <= 1) {
     return false;
   }
-  for (int i = 0; i < tot; i++) {
-    /* Weighted average, based on distance to point. */
-    blur_weight += (1.0f - nearest[i].dist / dist_sum) * gso->fn_pbuffer[nearest[i].index].weight;
+  if (dist_sum <= 1e-6f) {
+    /* coincident points: the distance weights are 0/0 (NaN), use the plain mean of the neighbours */
+    for (int i = 0; i < tot; i++) {
+      blur_weight += gso->fn_pbuffer[nearest[i].index].weight;
+    }
+    blur_weight /= count;
   }
-  blur_weight /= (count - 1);
+  else {
+    for (int i = 0; i < tot; i++) {
+      /* Weighted average, based on distance to point. */
+      blur_weight += (1.0f - nearest[i].dist / dist_sum) * gso->fn_pbuffer[nearest[i].index].weight;
+    }
+    blur_weight /= (count - 1);
+  }
 
   /* Blend weight with blurred weight. */
   dw->weight = interpf(blur_weight, dw->weight, inf);
@@ -541,19 +569,19 @@ static void gpencil_save_selected_point(tGP_BrushWeightpaintData *gso,
 
   /* Store point for finding nearest points (blur, smear). */
   if (gso->use_find_nearest) {
-    /* Create hash key, assuming there are no more than 65536 strokes in a frame
-     * and 65536 points in a stroke. */
-    const int point_hash = (gps_index << GP_STROKE_HASH_BITSHIFT) + index;
+    (void)gps_index;
+    PGWpointKey lookup_key = {gps, index};
 
     /* Prevent duplicate points in buffer. */
-    if (!BLI_ghash_haskey(gso->fn_added, POINTER_FROM_INT(point_hash))) {
+    if (!BLI_ghash_haskey(gso->fn_added, &lookup_key)) {
       /* Add stroke point to find-nearest buffer. */
       selected = &gso->fn_pbuffer[gso->fn_used];
       copy_v2_v2_int(selected->pc, pc);
       selected->weight = (dw == NULL) ? 0.0f : dw->weight;
 
-      BLI_ghash_insert(
-          gso->fn_added, POINTER_FROM_INT(point_hash), POINTER_FROM_INT(gso->fn_used));
+      PGWpointKey *point_key = MEM_mallocN(sizeof(*point_key), __func__);
+      *point_key = lookup_key;
+      BLI_ghash_insert(gso->fn_added, point_key, POINTER_FROM_INT(gso->fn_used));
 
       float pc_f[2];
       copy_v2_fl2(pc_f, (float)pc[0], (float)pc[1]);
@@ -564,7 +592,7 @@ static void gpencil_save_selected_point(tGP_BrushWeightpaintData *gso,
     }
     else {
       /* Update weight of point in buffer. */
-      int *idx = BLI_ghash_lookup(gso->fn_added, POINTER_FROM_INT(point_hash));
+      int *idx = BLI_ghash_lookup(gso->fn_added, &lookup_key);
       selected = &gso->fn_pbuffer[POINTER_AS_INT(idx)];
       selected->weight = (dw == NULL) ? 0.0f : dw->weight;
     }
@@ -864,6 +892,7 @@ int pg_wpaint_session_sample(PGWeightPaintSession *s, float x, float y, float pr
   int mouse[2];
   gso->mouse[0] = mouse[0] = (int)(x * scale);
   gso->mouse[1] = mouse[1] = (int)(y * scale);
+  if (!isfinite(pressure)) pressure = 1.0f; /* NaN passes both the >= test and clamp_f */
   gso->pressure = (pressure >= 0.99f) ? 1.0f : clamp_f(pressure, 0.0f, 1.0f);
   const int radius = ((brush->flag & GP_BRUSH_USE_PRESSURE) ? gso->brush->size * gso->pressure :
                                                               gso->brush->size);
@@ -901,7 +930,7 @@ static void pgt_wpaint_session_free(PGWeightPaintSession *s, bool touch_gpd)
   MEM_SAFE_FREE(gso->pbuffer);
   MEM_SAFE_FREE(gso->fn_pbuffer);
   if (gso->fn_added != NULL) {
-    BLI_ghash_free(gso->fn_added, NULL, NULL);
+    BLI_ghash_free(gso->fn_added, MEM_freeN, NULL);
   }
   if (gso->fn_kdtree != NULL) {
     BLI_kdtree_2d_free(gso->fn_kdtree);

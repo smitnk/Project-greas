@@ -175,6 +175,8 @@ int pg_gp_interpolate_run(bGPdata *gpd, bGPDlayer *active_gpl, int cfra, const P
       if (gps_to->totpoints > gps_from->totpoints) {
         BKE_gpencil_stroke_uniform_subdivide(gpd, gps_from, gps_to->totpoints, true);
       }
+      /* a failed subdivide (e.g. a 1-point stroke) leaves unequal counts: update_points would read past the shorter one */
+      if (gps_from->totpoints != gps_to->totpoints) continue;
       if (flipmode == PG_INTERP_FLIP) {
         BKE_gpencil_stroke_flip(gps_to);
       }

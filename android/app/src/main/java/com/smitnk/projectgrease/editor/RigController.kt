@@ -62,7 +62,7 @@ class RigController(private val native: NativeEditorBridge) {
     }
 
     private fun cmd(c: Int, bone: Int = -1, vararg args: Float, name: String? = null) =
-        native.armatureCommand(c, bone, if (args.isEmpty()) null else args, name).also { UNDO_NAMES[c]?.let(onUndoName) }
+        native.armatureCommand(c, bone, if (args.isEmpty()) null else args, name).also { r -> if (r >= 0) UNDO_NAMES[c]?.let(onUndoName) } // -1: the command failed, no step to name
     /** The Blender operator name of the command that just ran: names the undo step the caller pushes. */
     var onUndoName: (String) -> Unit = {}
     private val UNDO_NAMES = mapOf(CMD_CREATE to "Add Armature", CMD_REMOVE to "Delete", CMD_BONE_ADD to "Add Bone",
@@ -308,8 +308,8 @@ class RigController(private val native: NativeEditorBridge) {
         if (findBone(bone) < 0) {
             val m = mode
             if (m != MODE_EDIT) setMode(MODE_EDIT)
-            if (addBone(headX, headY, headX, headY - 60f, bone) < 0) return -1
-            setMode(m)
+            val added = try { addBone(headX, headY, headX, headY - 60f, bone) } finally { setMode(m) }
+            if (added < 0) return -1
         }
         val d = addDriver(timeOffsetPath(layer, modifier))
         if (d < 0) return -1
@@ -330,6 +330,14 @@ class RigController(private val native: NativeEditorBridge) {
         return setPose(b, p) >= 0
     }
 
+    /** `fn(angle)` becomes `fn(angle + extra)`; null when [old] is not a single fn( ... ) call. */
+    private fun addAngle(old: String, fn: String, extra: String): String? {
+        if (!old.startsWith("$fn(") || !old.endsWith(")")) return null
+        val inner = old.substring(fn.length + 1, old.length - 1)
+        var depth = 0
+        for (ch in inner) { if (ch == '(') depth++ else if (ch == ')' && --depth < 0) return null }
+        return if (depth == 0) "$fn($inner + $extra)" else null
+    }
     /**
      * Links the object property [prop] (master slider) to [path]/[index] with value = prop * [factor]
      * (added to an existing driver's expression, so a swap keeps its own key). Rotation of a 2D bone is a
@@ -338,7 +346,7 @@ class RigController(private val native: NativeEditorBridge) {
      */
     fun linkSlider(prop: String, path: String, index: Int, factor: Float, rotation: Boolean = false): Int {
         val v = prop.replace(Regex("[^A-Za-z0-9_]"), "_").let { if (it.firstOrNull()?.isDigit() != false) "p_$it" else it }
-        fun one(p: String, i: Int, term: (String) -> String): Boolean {
+        fun one(p: String, i: Int, term: (String) -> String, join: ((String, String) -> String?)? = null): Boolean {
             val d = addDriver(p, i)
             if (d < 0) return false
             val info = driver(d)
@@ -348,13 +356,16 @@ class RigController(private val native: NativeEditorBridge) {
             // the existing expression is kept as a term (a swap's round(swap)); a fresh driver is the term alone
             val old = if (vars == 0) null else runCatching {
                 org.json.JSONObject(json()).getJSONArray("drivers").getJSONObject(d).getString("expression") }.getOrNull()
-            val e = if (old == null) term(v) else old.replace("round(swap)", "round(swap + ${term(v)})").takeIf { it != old } ?: "$old + ${term(v)}"
+            val e = if (old == null) term(v) else join?.invoke(old, v) ?: old.replace("round(swap)", "round(swap + ${term(v)})").takeIf { it != old } ?: "$old + ${term(v)}"
             return setDriverExpression(d, e)
         }
-        if (!rotation) return if (one(path, index) { "$it*$factor" }) 1 else 0
+        if (!rotation) return if (one(path, index, { "$it*$factor" })) 1 else 0
         var n = 0
-        if (one(path, 0) { "cos($it*${factor / 2f})" }) n++
-        if (one(path, 3) { "sin($it*${factor / 2f})" }) n++
+        // a second slider on the same rotation sums the angles inside one cos / sin: summing the cos terms
+        // themselves would make w up to 2 (a non-unit quaternion)
+        val half = factor / 2f
+        if (one(path, 0, { "cos($it*$half)" }, { old, t -> addAngle(old, "cos", "$t*$half") })) n++
+        if (one(path, 3, { "sin($it*$half)" }, { old, t -> addAngle(old, "sin", "$t*$half") })) n++
         return n
     }
 }

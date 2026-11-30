@@ -135,8 +135,8 @@ struct ArmGL {
 /* GL names belong to one EGL context (each renderer / export has its own, no sharing): keep the bone
  * programs and buffers per context so a second context neither reuses nor deletes another one's names. */
 std::map<EGLContext, ArmGL> g_arm_by_ctx;
-ArmGL &arm_gl() { return g_arm_by_ctx[eglGetCurrentContext()]; }
-#define g_arm (arm_gl())
+ArmGL &arm_ctx_state() { return g_arm_by_ctx[eglGetCurrentContext()]; }
+#define g_arm (arm_ctx_state())
 
 GLuint arm_link(const char *vsrc, const char *fsrc, std::initializer_list<const char *> attrs)
 {
